@@ -42,6 +42,7 @@
 #include "core/trailer.h"
 #include "core/tmdb.h"
 #include "core/audorig.h"
+#include "core/audmatch.h"
 #include "core/parental.h"
 #include "ui/glass.h"
 #include "core/rating.h"
@@ -161,7 +162,8 @@ static struct {
      read once as it comes (best_facts), the best fit for this TV among them all */
   struct { char vid[SB_VID]; struct { char name[96]; Stream *items; BestFacts *f; int n, st, nf, came; unsigned tok; Mo ia; } g[SRC_G]; int ng, on, bg, bi; } srcs; /* st: 0 not asked, 1 asked (or came, its streams still being read: nf of n, came set), 2 shown, 3 came empty; ia: its rows fading in as they come; bg/bi: the best fit (-1 none) */
   /* subs */ SubEntry *ext; int next_; int nExt, extLoading; char curSub[SB_SUB_URL + 8]; struct { int list; char addon[64], lang[24]; } pick; Cue *cues; int ncues; double subDelay; VidTrack emb[16]; int nEmb; int autoSubDone; unsigned subReq; unsigned trSubTok; int locDone;
-  int curAud; int autoAudDone; int didResume;
+  int curAud; int autoAudDone; int userPickedAud; int restoreAud; int didResume;
+  int wasLive, netRetries, initNetRetried; double netRetryWin, netRetryAt;
   /* sound this TV can't decode (DTS, TrueHD): when the DTS track started playing, the codecs refused on this stream (error
      200), what was said */ struct { double playAt, hidAt; char bad[4][16]; int nbad, said, gaveUp, switches;
     /* the sound converted on this device (hproxy): 0 no, 1 opening, 2 playing it; the file's audio track converted, the
@@ -169,7 +171,7 @@ static struct {
     int conv, convOrd, hevc; double convAt, convT0, okAt, deferUntil; char outDesc[24]; /* outDesc: what the TV gets ("AC3 5.1"), for Stats for nerds */
     /* the same conversion for a Dolby Vision profile 7 picture: dv the picture goes out as 8.1, copyA the audio track as
        it is, dvTried started once already, dvSeen what the TV showed was checked */
-    int dv, copyA, dvTried, dvSeen; double dvAt; } dts; /* dv: the Dolby Vision profile going through (7 as 8.1; 8, 5 as they are), 0 none */
+    int dv, copyA, dvTried, dvSeen, dvStrip, dvStripTried; double dvAt; } dts; /* dv: the Dolby Vision profile going through (7 as 8.1; 8, 5 as they are), 0 none; dvStrip: DV stripped to HDR10/HDR10+ base */
   PChap chap[64]; int nchap; int chLast; double chAt; int chapGen, mp4Asked; double chapReadyAt; /* the file's chapters (nm "" when only numbered); the one the pill last named, when it changed */
   int epState; double played, playTick, pzSince; /* the series' place: 0 not decided, 1 this episode is it, 2 an earlier one (it becomes the place once watched a while), 3 a special (never); played: seconds really watched */
   int txtAgain, txtAgainAuto; unsigned picGaveUp; double txtAgainAt; /* (txtAgainAuto: parked by the automatic choice; picGaveUp: the picture tracks the TV never listed, a bit each: never chosen by itself again this film) */ /* an embedded track the TV draws, chosen again on the reloaded stream once it lists it (n + 1; 0 none); since when (a picture track never listed is let go) */
@@ -371,8 +373,10 @@ static const char *fail_reason(void) {
   if (http && P.httpSt >= 400) return T("The stream’s server didn’t send the video");
   /* the TV read the file and refused its format (201 / 203 its codec, 204 "Fail To Demultiplex" its container): said as that
      even on a torrent with few peers, which only waits for data, it does not end in these */
-  int fmtRefused = tv_code(tv, 201, 201) || tv_code(tv, 203, 204) || strstr(tv, "Codec") || strstr(tv, "Demultiplex");
-  { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); fmtRefNow = fmtRefused ? 0x100 | best_fmt_blame(raw) : 0; } /* (fail reads it: the format the refusal is put down to) */
+  int audioRef = video_audio_unsupported() || ((tv_code(tv, 200, 200) || tv_code(tv, 203, 203)) && c && ((strstr(lab, "truehd") && !c->truehd) || ((has_word(lab, "dts") || strstr(lab, "dts-hd") || strstr(lab, "dts-x")) && !c->dts)));
+  int codecRef = tv_code(tv, 201, 201) || tv_code(tv, 203, 203) || strstr(tv, "Codec");
+  int fmtRefused = codecRef || tv_code(tv, 204, 204) || strstr(tv, "Demultiplex");
+  { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); fmtRefNow = (!P.wasLive && !audioRef && codecRef) ? 0x100 | best_fmt_blame(raw) : 0; } /* (fail reads it: never poison on 204 demux, audio refusals, or mid-stream drops) */
   if (P.isP2p && !fmtRefused && (!P.p2pLine[0] || atoi(P.p2pLine) < 2)) return T("Not enough peers yet");
   if (strstr(tv, "Network") || tv_code(tv, 300, 399)) return T("The connection to the stream dropped");
   int hevc = has_word(lab, "x265") || has_word(lab, "h265") || strstr(lab, "h.265") || strstr(lab, "h 265") || has_word(lab, "hevc"), ten = strstr(lab, "10bit") || strstr(lab, "10 bit") || strstr(lab, "10-bit") || has_word(lab, "hdr") || has_word(lab, "hdr10");
@@ -382,7 +386,7 @@ static const char *fail_reason(void) {
      another app was told "can't play HEVC 10-bit") */
   if (fmtRefused) {
     if (c && has_word(lab, "av1") && !c->av1) return T("This TV can’t play AV1 video");
-    if (c && hevc && ten && !c->hdr) return T("This TV can’t play HEVC 10-bit video");
+    if (c && hevc && ten && !c->hdr && c->maxRes < 2160) return T("This TV can’t play HEVC 10-bit video");
     if (c && strstr(hdr, "DV") && !strstr(hdr, "HDR") && !c->dv) return T("This TV can’t play Dolby Vision video");
     if (c && res && !strcmp(res, "4K") && c->maxRes && c->maxRes < 2160) return T("This TV can’t play 4K video");
     int hdrS = has_word(lab, "hdr") || has_word(lab, "hdr10") || strstr(lab, "hdr10+") || has_word(lab, "hlg");
@@ -929,16 +933,26 @@ static int aud_bad(const VidTrack *t) {
   for (int i = 0; i < P.dts.nbad; i++) if (t->codec[0] && !strcasecmp(P.dts.bad[i], t->codec)) return 1;
   return 0;
 }
-/* the TV's list, its codecs and languages filled from the file's own tracks (same order) where the TV leaves them
-   out (a dub it does not name shows by its language, not as Audio 2); every list of the audio tracks reads this one */
-static int aud_list(VidTrack *ts, int max) {
-  int n = video_audio_tracks(ts, max); if (!n || !mkv_listed(mkv)) return n;
-  MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16);
-  if (m == n) for (int i = 0; i < n; i++) {
-    if (!ts[i].codec[0]) { snprintf(ts[i].codec, sizeof ts[i].codec, "%s", ma[i].codec); if (!ts[i].channels) ts[i].channels = ma[i].channels; }
-    if ((!ts[i].lang[0] || !strcmp(ts[i].lang, "und")) && ma[i].lang[0] && strcmp(ma[i].lang, "und")) snprintf(ts[i].lang, sizeof ts[i].lang, "%s", ma[i].lang); }
+/* the TV's list, its codecs and languages filled from the file's own tracks (even when the TV omits unsupported
+   tracks like DTS, TrueHD, Opus, or FLAC) */
+static int mkv_aud_bad(const MkvAudio *a);
+static int aud_convertible(const char *codec) {
+  int f = aud_codec_family(codec);
+  if (f == AUD_FAM_DTS || f == AUD_FAM_TRUEHD || f == AUD_FAM_OPUS ||
+      f == AUD_FAM_FLAC || f == AUD_FAM_VORBIS || f == AUD_FAM_PCM) return 1;
+  for (int i = 0; i < P.dts.nbad; i++) if (codec && codec[0] && !strcasecmp(P.dts.bad[i], codec)) return 1;
+  return 0;
+}
+static int aud_list_ex(VidTrack *ts, int max, int *tvToMkv, uint32_t *matchedMask) {
+  int n = video_audio_tracks(ts, max);
+  if (tvToMkv) for (int i = 0; i < n; i++) tvToMkv[i] = -1;
+  if (matchedMask) *matchedMask = 0;
+  if (!n || !mkv || !mkv_listed(mkv)) return n;
+  MkvAudio ma[AUD_MAX]; int m = mkv_audio_tracks(mkv, ma, AUD_MAX);
+  aud_merge_mkv(ts, n, ma, m, mkv_aud_bad, lang_match, tvToMkv, matchedMask);
   return n;
 }
+static int aud_list(VidTrack *ts, int max) { return aud_list_ex(ts, max, NULL, NULL); }
 static void play_av(char *hdr, size_t hc, char *codec, size_t cc, char *chs, size_t sc); /* (below, by the info line) */
 static void aud_label(const VidTrack *t, char *out, size_t cap) { /* "AC3 5.1" */
   char c[16]; size_t i = 0; const char *s = t->codec; if (!strncmp(s, "A_", 2)) s += 2; for (; s[i] && i + 1 < sizeof c; i++) c[i] = (char)toupper((unsigned char)s[i]); c[i] = 0;
@@ -951,16 +965,24 @@ static void auto_audio_original(void) {
   if (P.isTrailer || !aud_original_mode()) { P.autoAudDone = 1; return; }
   const char *ol = tmdb_orig_lang(P.id); if (!ol) return; /* (still asked: again in a moment) */
   if (!*ol) { P.autoAudDone = 1; fprintf(stderr, "[audio] Original: the title's language isn't known, the file's own track\n"); return; }
-  VidTrack ts[16]; int n = aud_list(ts, 16); if (!n) return; /* (the tracks not listed yet) */
-  AudInfo ai[16]; MkvAudio ma[16]; int m = mkv && mkv_listed(mkv) ? mkv_audio_tracks(mkv, ma, 16) : 0;
-  for (int i = 0; i < n; i++) { ai[i].lang = ts[i].lang; ai[i].name = ts[i].name[0] ? ts[i].name : m == n ? ma[i].name : ""; ai[i].def = m == n ? ma[i].def : 0; ai[i].bad = aud_bad(&ts[i]); }
+  VidTrack ts[AUD_MAX]; int tvToMkv[AUD_MAX]; int n = aud_list_ex(ts, AUD_MAX, tvToMkv, NULL); if (!n) return; /* (the tracks not listed yet) */
+  int anyNoLang = 0; for (int i = 0; i < n; i++) if (!ts[i].lang[0]) anyNoLang = 1;
+  if (anyNoLang && mkv && !mkv_listed(mkv) && mkv_state(mkv) != MKV_FALLBACK && P.liveT0 > 0 && now_() - P.liveT0 < 6) return; /* wait briefly for MKV head backfill */
+  AudInfo ai[AUD_MAX]; MkvAudio ma[AUD_MAX]; int m = mkv && mkv_listed(mkv) ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0;
+  for (int i = 0; i < n; i++) {
+    int mj = tvToMkv[i];
+    ai[i].lang = ts[i].lang;
+    ai[i].name = ts[i].name[0] ? ts[i].name : (mj >= 0 && mj < m) ? ma[mj].name : "";
+    ai[i].def = (mj >= 0 && mj < m) ? ma[mj].def : 0;
+    ai[i].bad = aud_bad(&ts[i]);
+  }
   int pick = aud_pick_original(ol, ai, n, subs_lang_match); P.autoAudDone = 1;
   if (pick < 0) { fprintf(stderr, "[audio] Original: no %s track in this file, its own stays\n", ol); return; }
   if (ts[pick].idx == video_audio_current()) { fprintf(stderr, "[audio] Original: %s already plays (%d of %d)\n", ol, pick + 1, n); return; }
   set_audio(ts[pick].idx); fprintf(stderr, "[audio] Original: the %s track (%d of %d: %s)\n", ol, pick + 1, n, ai[pick].name); }
 static void auto_audio(void) {
   if (P.autoAudDone) return; const char *want = aud_want(), *an = js_str(show_pref(), "an", ""); if (!*want) { auto_audio_original(); return; } /* (this show's own, else the settings'; neither: Original) */
-  VidTrack ts[16]; int n = aud_list(ts, 16); if (!n) return; int pick = -1;
+  VidTrack ts[AUD_MAX]; int n = aud_list(ts, AUD_MAX); if (!n) return; int pick = -1;
   if (*an) for (int i = 0; i < n; i++) if (lang_match(ts[i].lang, want) && !strcmp(ts[i].name, an) && !aud_bad(&ts[i])) { pick = i; break; } /* the same track by its name */
   if (pick >= 0) { P.autoAudDone = 1; set_audio(ts[pick].idx); fprintf(stderr, "[audio] this show's track: %s\n", an); return; }
   for (int i = 0; i < n; i++) if (lang_match(ts[i].lang, want) && (pick < 0 || (aud_bad(&ts[pick]) && !aud_bad(&ts[i])))) pick = i; /* in that language, one whose sound plays here first */
@@ -972,25 +994,44 @@ static void auto_audio(void) {
 }
 /* No track this TV plays: the file is converted on the TV itself (video copied, the sound as Dolby Digital 5.1) and
    played from a local HLS stream through the same pipeline, from the same moment; the subtitles still read the file.
-   Not for a stream that isn't a plain http file, nor HEVC where this TV showed it can't play it from HLS. tvIdx: the
-   track in the TV's list (the same order as the file's), -1 the first DTS / TrueHD one. 1 started */
+   Not for a stream that isn't a plain http file, nor HEVC where this TV showed it can't play it from HLS. */
 static int dv7_wanted(void);
 static void auto_sub(void);
-static int dts_convert(int tvIdx, const char *why) {
+static int aud_copyable(const char *codec);
+static int dv_strip_needed(void) { const TvCaps *c = best_caps(); return c && !c->dv; }
+static int label_has_dv(const char *lab) {
+  return has_word(lab, "dv") || has_word(lab, "dovi") || strstr(lab, "dolby vision") || has_word(lab, "dolbyvision");
+}
+static int label_has_hdr_base(const char *lab) {
+  return strstr(lab, "hdr10+") || strstr(lab, "hdr10 +") || strstr(lab, "hdr10plus") || strstr(lab, "hdr10 plus") ||
+         has_word(lab, "hdr10p") || has_word(lab, "hdr10") || has_word(lab, "hdr") || has_word(lab, "hlg");
+}
+static int dts_convert_mkv(int mkvOrd, const char *why) {
   if (P.isTrailer || P.isHls || strncmp(P.url, "http", 4) || !hls_conv_available()) return 0;
   char vc[32] = ""; int hevc = mkv_video_codec(mkv, vc, sizeof vc) ? strstr(vc, "HEVC") != NULL : has_word(P.sname, "hevc") || has_word(P.sname, "x265") || has_word(P.sname, "h265");
   if (hevc && best_learned("hlsHevcOk") == 0 && !best_tv_lacks_dts()) { fprintf(stderr, "[dts] no conversion: HEVC from local HLS failed on this TV before\n"); return 0; }
-  int ord = tvIdx; MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16);
-  if (ord >= m || (ord >= 0 && !aud_kind(ma[ord].codec))) ord = -1; /* (the TV's list and the file's disagree: the first DTS / TrueHD one) */
+  MkvAudio ma[AUD_MAX]; int m = mkv ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0;
+  int ord = mkvOrd;
+  if (ord >= m || (ord >= 0 && !aud_convertible(ma[ord].codec) && !aud_copyable(ma[ord].codec))) ord = -1;
+  int copy = ord >= 0 && ord < m && !mkv_aud_bad(&ma[ord]) && aud_copyable(ma[ord].codec);
   P.dts.conv = 1; P.dts.convOrd = ord; P.dts.hevc = hevc; P.dts.convT0 = now_(); P.dts.convAt = P.live ? video_time() : P.startAt;
   if (sub_pictures() && pics_ours_n(atoi(P.curSub + 4))) set_emb_sub(atoi(P.curSub + 4)); /* (pictures: drawn here from the file from now on) */
   else if (sub_pictures() && P.mkvTracksOk && mkv && pics_here() && !picsubs_known()) picConvWait = 1; /* (the decoders still being looked for: decided the moment they are) */
   else if (sub_pictures()) { P.txtAgain = 0; toast(T("Couldn\xe2\x80\x99t load these subtitles"), 3000, NULL); subs_off(); P.autoSubDone = 0; auto_sub(); } /* (a picture track on: the converted stream carries none; the usual choice instead (a text track, an addon\x27s), never a ticked row that shows nothing) */
-  P.dts.dv = dv7_wanted(); P.dts.copyA = 0; P.dts.dvTried = 1; /* a profile 7 picture: 8.1 in the same run */
-  hls_conv_start(P.url, ord, (mkv_has_index(mkv) == 0 ? HC_NOINDEX : 0) | (P.dts.dv == 7 ? HC_DV81 : 0));
-  fprintf(stderr, "[dts] path c: converting audio track %d (%s, %s%s) at %.0f s\n", ord, why, hevc ? "HEVC" : vc[0] ? vc : "video", P.dts.dv == 7 ? ", Dolby Vision 7 as 8.1" : P.dts.dv ? ", Dolby Vision kept" : "", P.dts.convAt);
+  P.dts.dv = dv7_wanted(); P.dts.dvStrip = !P.dts.dv && dv_strip_needed(); P.dts.copyA = copy; P.dts.dvTried = 1; /* a profile 7 picture: 8.1 on DV TVs, DV stripped on non-DV TVs */
+  int fl = (mkv_has_index(mkv) == 0 ? HC_NOINDEX : 0) | (P.dts.dv == 7 ? HC_DV81 : 0) | (P.dts.dvStrip ? HC_STRIP_DV : 0) | (copy ? HC_COPYAUDIO : 0);
+  hls_conv_start(P.url, ord, fl);
+  fprintf(stderr, "[dts] path c: converting audio track %d (%s, %s, %s%s) at %.0f s\n", ord, why, copy ? "copied" : "AC3", hevc ? "HEVC" : vc[0] ? vc : "video", P.dts.dv == 7 ? ", Dolby Vision 7 as 8.1" : P.dts.dvStrip ? ", DV stripped to HDR10 base" : P.dts.dv ? ", Dolby Vision kept" : "", P.dts.convAt);
   toast(T("Converting the sound for this TV…"), 4000, NULL);
   return 1;
+}
+static int dts_convert(int tvIdx, const char *why) {
+  int ord = tvIdx;
+  if (tvIdx >= 0 && mkv && mkv_listed(mkv)) {
+    VidTrack ts[AUD_MAX]; int tvToMkv[AUD_MAX]; int n = aud_list_ex(ts, AUD_MAX, tvToMkv, NULL);
+    for (int i = 0; i < n; i++) if (ts[i].idx == tvIdx && tvToMkv[i] >= 0) { ord = tvToMkv[i]; break; }
+  }
+  return dts_convert_mkv(ord, why);
 }
 /* ---- Dolby Vision profile 7 (Blu-ray remuxes: a base layer, an enhancement layer and the RPU in one track). A TV
    with Dolby Vision shows such a file as HDR10 only; converted here to single-layer profile 8.1 (the enhancement
@@ -1017,20 +1058,22 @@ static int mkv_aud_bad(const MkvAudio *a) { VidTrack v; memset(&v, 0, sizeof v);
 /* the track that goes with the converted picture: the default-audio language, else the file's default, else the first;
    one this TV can't decode gives way to one it plays in the same language, else it is converted. -1 none fits */
 static int dv7_audio(int *copy) {
-  MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16), pick = -1; if (!m) return -1;
+  MkvAudio ma[AUD_MAX]; int m = mkv_audio_tracks(mkv, ma, AUD_MAX), pick = -1; if (!m) return -1;
   const char *want = aud_want();
+  for (int i = 0; i < m && pick < 0; i++) if (*want && lang_match(ma[i].lang, want) && !aud_is_commentary(ma[i].name)) pick = i;
   for (int i = 0; i < m && pick < 0; i++) if (*want && lang_match(ma[i].lang, want)) pick = i;
   for (int i = 0; i < m && pick < 0; i++) if (ma[i].def) pick = i;
   if (pick < 0) pick = 0;
   if (mkv_aud_bad(&ma[pick]) || !aud_copyable(ma[pick].codec))
-    for (int i = 0; i < m; i++) if (!mkv_aud_bad(&ma[i]) && aud_copyable(ma[i].codec) && !strcasecmp(ma[i].lang, ma[pick].lang)) { pick = i; break; }
+    for (int i = 0; i < m; i++) if (!mkv_aud_bad(&ma[i]) && aud_copyable(ma[i].codec) && !strcasecmp(ma[i].lang, ma[pick].lang) && !aud_is_commentary(ma[i].name)) { pick = i; break; }
   if (!mkv_aud_bad(&ma[pick]) && aud_copyable(ma[pick].codec)) { *copy = 1; return pick; }
-  if (aud_kind(ma[pick].codec)) { *copy = 0; return pick; } /* DTS / TrueHD this TV can't decode: as Dolby Digital */
+  if (aud_convertible(ma[pick].codec)) { *copy = 0; return pick; } /* DTS / TrueHD / Opus / FLAC / PCM: as Dolby Digital */
   return -1;
 }
 static int conv_flags(int ord) { /* another audio track while converting */
-  MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16), copy = P.dts.dv && ord >= 0 && ord < m && !mkv_aud_bad(&ma[ord]) && aud_copyable(ma[ord].codec);
-  return (mkv_has_index(mkv) == 0 ? HC_NOINDEX : 0) | (P.dts.dv == 7 ? HC_DV81 : 0) | (copy ? HC_COPYAUDIO : 0);
+  MkvAudio ma[AUD_MAX]; int m = mkv ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0;
+  int copy = (ord >= 0 && ord < m) ? (!mkv_aud_bad(&ma[ord]) && aud_copyable(ma[ord].codec)) : P.dts.copyA;
+  return (mkv_has_index(mkv) == 0 ? HC_NOINDEX : 0) | (P.dts.dv == 7 ? HC_DV81 : 0) | ((P.dts.dvStrip || (!P.dts.dv && dv_strip_needed())) ? HC_STRIP_DV : 0) | (copy ? HC_COPYAUDIO : 0);
 }
 static int dv7_convert(const char *why) {
   int prof = P.dts.conv || P.dts.dvTried ? 0 : dv7_wanted(); if (!prof) return 0;
@@ -1042,6 +1085,35 @@ static int dv7_convert(const char *why) {
   else if (sub_pictures()) { P.txtAgain = 0; toast(T("Couldn\xe2\x80\x99t load these subtitles"), 3000, NULL); subs_off(); P.autoSubDone = 0; auto_sub(); } /* (a picture track on: the converted stream carries none; the usual choice instead (a text track, an addon\x27s), never a ticked row that shows nothing) */
   hls_conv_start(P.url, ord, (mkv_has_index(mkv) == 0 ? HC_NOINDEX : 0) | (prof == 7 ? HC_DV81 : 0) | (copy ? HC_COPYAUDIO : 0));
   fprintf(stderr, "[dv] profile %d (%s): the picture %s, audio track %d %s, from %.0f s\n", prof, why, prof == 7 ? "as 8.1" : "as it is, its Dolby Vision kept", ord, copy ? "copied" : "as Dolby Digital", P.dts.convAt);
+  return 1;
+}
+/* A non-DV TV refused a hybrid DV + HDR10 / DV + HDR10+ stream (201/202/203/204): remux it locally via libsbdts
+   with SBD_STRIP_DV so the TV receives clean HDR10 / HDR10+ base video with no DOVI RPU/EL or PMT descriptor. */
+static int dv_strip_convert(const char *why) {
+  if (P.isTrailer || P.isHls || strncmp(P.url, "http", 4) || !hls_conv_available() || !dv_strip_needed() || P.dts.conv || P.dts.dvStripTried) return 0;
+  if (best_learned("hlsHevcOk") == 0 && !best_tv_lacks_dts()) return 0;
+  char lab[1100]; snprintf(lab, sizeof lab, "%s %s", P.sname, P.st.filename); for (char *q = lab; *q; q++) *q = (char)tolower((unsigned char)*q);
+  int ok = 0;
+  if (mkv && mkv_listed(mkv)) {
+    int el = 0, p = mkv_dovi(mkv, &el);
+    if (p == 5) return 0; /* profile 5 has no HDR10 base layer */
+    if (p == 7 || p == 8 || (label_has_dv(lab) && label_has_hdr_base(lab))) ok = 1;
+  } else if (label_has_dv(lab) && label_has_hdr_base(lab)) {
+    ok = 1;
+  }
+  if (!ok) return 0;
+  int copy = 1, ord = -1;
+  if (mkv && mkv_listed(mkv)) { ord = dv7_audio(&copy); if (ord < 0) return 0; }
+  P.dts.dvStripTried = 1; P.dts.dvStrip = 1; P.dts.dv = 0; P.dts.dvTried = 1;
+  P.dts.conv = 1; P.dts.convOrd = ord; P.dts.copyA = copy; P.dts.hevc = 1;
+  P.dts.convT0 = now_(); P.dts.convAt = P.lastPos > 1 ? P.lastPos : P.startAt;
+  if (sub_pictures() && pics_ours_n(atoi(P.curSub + 4))) set_emb_sub(atoi(P.curSub + 4));
+  else if (sub_pictures() && P.mkvTracksOk && mkv && pics_here() && !picsubs_known()) picConvWait = 1;
+  else if (sub_pictures()) { P.txtAgain = 0; toast(T("Couldn\xe2\x80\x99t load these subtitles"), 3000, NULL); subs_off(); P.autoSubDone = 0; auto_sub(); }
+  video_unload();
+  hls_conv_start(P.url, ord, (mkv_has_index(mkv) == 0 ? HC_NOINDEX : 0) | HC_STRIP_DV | (copy ? HC_COPYAUDIO : 0));
+  fprintf(stderr, "[dv] stripping Dolby Vision to HDR10 base (%s): audio track %d %s, from %.0f s\n", why, ord, copy ? "copied" : "as Dolby Digital", P.dts.convAt);
+  toast(T("Playing in HDR10…"), 3500, NULL);
   return 1;
 }
 /* A stream whose text says Dolby Vision from a Blu-ray (a remux, FEL / MEL) or in a Matroska file, on a TV with Dolby Vision:
@@ -1061,6 +1133,11 @@ static void dts_conv_tick(void) {
   if (P.dts.conv == 1) {
     char url[256], why[160]; HlsConvInfo ci; int st = hls_conv_poll(url, sizeof url, why, sizeof why, &ci);
     if (!st) return;
+    if (st < 0 && P.dts.dvStrip) {
+      P.dts.conv = 0; P.dts.dvStrip = 0; P.dts.gaveUp = 1;
+      fprintf(stderr, "[dv] HDR10 strip failed: %s\n", why);
+      fail(strstr(why, "profile 5") ? T("This TV can’t play Dolby Vision video") : T("The video format isn’t supported by this TV"));
+      return; }
     if (st < 0 && P.dts.dv && P.dts.copyA) { /* the picture only: the file as it is, nothing said */
       P.dts.conv = 0; P.dts.dv = 0; fprintf(stderr, "[dv] the converter can't take this file (%s): played as it is\n", why);
       if (video_state() == VID_IDLE) { P.live = 0; P.liveT0 = 0; P.didResume = 0; video_load(play_url()); }
@@ -1071,7 +1148,7 @@ static void dts_conv_tick(void) {
       if (video_state() == VID_IDLE) { P.live = 0; P.liveT0 = 0; P.didResume = 0; video_load(play_url()); } /* the picture as before, without its sound */
       return; }
     P.dts.conv = 2; P.dts.hevc = strstr(ci.vcodec, "hevc") != NULL; P.dts.convT0 = now_(); P.dts.okAt = 0;
-    { const char *fc = strstr(ci.path, "E-AC3") || strstr(ci.path, "EAC3") ? "E-AC3" : strstr(ci.path, "AC3") ? "AC3" : strstr(ci.path, "AAC") ? "AAC" : ""; char chs[8] = ""; if (ci.outCh >= 3) snprintf(chs, sizeof chs, " %d.1", ci.outCh - 1); else if (ci.outCh > 0) snprintf(chs, sizeof chs, " %d.0", ci.outCh);
+    { const char *fc = strcasestr(ci.path, "E-AC3") || strcasestr(ci.path, "EAC3") ? "E-AC3" : strcasestr(ci.path, "AC3") ? "AC3" : strcasestr(ci.path, "AAC") ? "AAC" : ""; char chs[8] = ""; if (ci.outCh >= 3) snprintf(chs, sizeof chs, " %d.1", ci.outCh - 1); else if (ci.outCh > 0) snprintf(chs, sizeof chs, " %d.0", ci.outCh);
       snprintf(P.dts.outDesc, sizeof P.dts.outDesc, "%s%s", fc, *fc ? chs : ""); } /* (what the TV gets: "AC3 5.1") */
     double at = P.live && video_has_media() ? video_time() : P.dts.convAt; if (at < 1) at = P.startAt;
     P.live = 0; P.liveT0 = 0; P.didResume = 0; P.startAt = at > 1 ? at : P.startAt; P.curAud = -1; P.infoKey[0] = 0;
@@ -1098,6 +1175,9 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
   fprintf(stderr, "[dts] the converted stream didn't play (%s)\n", why);
   { int mk; double ln, wl, rd; hls_conv_pace(&mk, &ln, &wl, &rd); crashrep_ctx("conv", "failed: %s (%d piece(s) of %.0f s made in %.0f s, %.0f s waiting for the source)", why, mk, ln, wl, rd); crashrep_film_end(); }
   video_unload(); /* first: the TV let go of the stream, so what it still asks of it (gone once the run stops) is not taken for this attempt's error */
+  if (P.dts.dvStrip && P.dts.copyA) {
+    hls_conv_stop(); P.dts.conv = 0; P.dts.dvStrip = 0; P.dts.gaveUp = 1;
+    fail(T("The video format isn’t supported by this TV")); return; }
   if (P.dts.dv) { /* the converted picture: not converted again on this TV; from here the file as it is, or (DTS) the sound alone converted */
     { int mk; double ln, wl, rdd; hls_conv_pace(&mk, &ln, &wl, &rdd); int ahead = mk >= 2 && wl < ln * 0.8 && rdd < wl * 0.6; /* (as for HEVC below: a source too slow teaches nothing) */
       if (ahead && best_learned(dv_lesson(P.dts.dv)) != 1) best_learn(dv_lesson(P.dts.dv), 0); /* (a "yes" this TV already showed stays: one stream that failed, for whatever reason, doesn't undo it) */
@@ -1125,22 +1205,57 @@ static void dts_conv_failed(const char *why) { /* the converted stream didn't pl
     fprintf(stderr, "[dts] said: the source too slow (%.0f Mbit/s film, %.0f Mbit/s measured)\n", fm, link); }
   hls_conv_stop(); P.dts.conv = 0; P.dts.gaveUp = 1; fail(msg);
 }
+static const char *wanted_aud_lang(const MkvAudio *ma, int m) {
+  const char *w = aud_want();
+  if (w && *w) return w;
+  const char *ol = tmdb_orig_lang(P.id);
+  if (ol && *ol) return ol;
+  for (int i = 0; i < m; i++) if (ma[i].def && ma[i].lang[0]) return ma[i].lang;
+  return "";
+}
 /* Once a second while playing: the track the TV plays is checked against what this TV decodes. DTS still unknown here
    is left to the TV (3 s of play without an error 200 teaches "yes", the error "no"); a track that can't play gives way
-   to one that does, in the language of the default-audio setting, else the same language, else the first; with none,
-   the reason is said once and the picture plays on */
+   to one that does, in the language of the default-audio setting, else the same language, else converts via libsbdts. */
 static void dts_tick(void) {
   if (P.dts.conv) { dts_conv_tick(); return; }
   if (!P.dts.dvTried && mkv_listed(mkv) && dv7_convert("read in the file's head")) return;
   if (P.isTrailer || P.dts.gaveUp) return;
-  /* #43: a 2025 LG set may leave a file's DTS / TrueHD tracks out of its own list (or name them otherwise) and play the
-     picture silent: when the file has no other sound and the TV lists none of them, the file's own say, 3 s in */
-  if (best_tv_lacks_dts() && best_dts_mode() != 2 && mkv_listed(mkv) && video_state() == VID_PLAYING) {
-    MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16), bad = 0, good = 0; for (int i = 0; i < m; i++) { if (aud_kind(ma[i].codec)) bad++; else good++; }
-    VidTrack tl[16]; int tn = aud_list(tl, 16), tvBad = 0; for (int i = 0; i < tn; i++) if (aud_kind(tl[i].codec)) tvBad = 1;
-    if (bad && !good && !tvBad) { if (!P.dts.hidAt) P.dts.hidAt = now_(); else if (now_() - P.dts.hidAt >= 3) { P.dts.hidAt = 0; if (dts_convert(-1, "the TV lists none of the file's DTS / TrueHD tracks")) return; fprintf(stderr, "[dts] the TV lists none of the file's DTS / TrueHD tracks, and it can't be converted here\n"); P.dts.gaveUp = 1; return; } }
-    else P.dts.hidAt = 0; }
-  VidTrack ts[16]; int n = aud_list(ts, 16); if (!n) return; /* only after the TV listed them: choosing earlier stalls it */
+  VidTrack ts[AUD_MAX]; int tvToMkv[AUD_MAX]; uint32_t matchedMask = 0;
+  int n = aud_list_ex(ts, AUD_MAX, tvToMkv, &matchedMask);
+  /* #43: webOS 25+ may omit a file's DTS / TrueHD / Opus / FLAC tracks from sourceInfo (leaving only foreign dubs,
+     commentary, or nothing at all): convert the omitted wanted track 3 s in. */
+  if (best_dts_mode() != 2 && hls_conv_available() && !P.userPickedAud && mkv && mkv_listed(mkv) && video_state() == VID_PLAYING) {
+    MkvAudio ma[AUD_MAX]; int m = mkv_audio_tracks(mkv, ma, AUD_MAX);
+    int bad = 0, good = 0, tvBad = 0;
+    for (int i = 0; i < m; i++) { if (mkv_aud_bad(&ma[i])) bad++; else good++; }
+    for (int i = 0; i < n; i++) if (aud_bad(&ts[i])) tvBad = 1;
+    int needConvOrd = -1; const char *why = NULL;
+    if (best_tv_lacks_dts() && bad && !good && !tvBad) { needConvOrd = -1; why = "the TV lists none of the file's DTS / TrueHD tracks"; }
+    else {
+      const char *want = wanted_aud_lang(ma, m);
+      if (want && *want) {
+        int havePlayableWant = 0;
+        for (int i = 0; i < n; i++) if (lang_match(ts[i].lang, want) && !aud_bad(&ts[i]) && !aud_is_commentary(ts[i].name)) { havePlayableWant = 1; break; }
+        if (!havePlayableWant) {
+          for (int j = 0; j < m; j++) {
+            int omitted = j < 32 ? !(matchedMask & (1u << j)) : 0;
+            if ((omitted || mkv_aud_bad(&ma[j])) && aud_convertible(ma[j].codec) && lang_match(ma[j].lang, want) && !aud_is_commentary(ma[j].name)) {
+              needConvOrd = j; why = "wanted track omitted by TV"; break;
+            }
+          }
+        }
+      }
+    }
+    if (why) {
+      if (!P.dts.hidAt) P.dts.hidAt = now_();
+      else if (now_() - P.dts.hidAt >= 3) {
+        P.dts.hidAt = 0;
+        if (dts_convert_mkv(needConvOrd, why)) return;
+        fprintf(stderr, "[dts] %s, and it can't be converted here\n", why); P.dts.gaveUp = 1; return;
+      }
+    } else P.dts.hidAt = 0;
+  }
+  if (!n) return; /* only after the TV listed them: choosing earlier stalls it */
   int cur = P.curAud >= 0 ? P.curAud : video_audio_current(), ci = 0; for (int i = 0; i < n; i++) if (ts[i].idx == cur) ci = i;
   VidTrack *t = &ts[ci]; int kind = aud_kind(t->codec), unsup = video_audio_unsupported();
   if (kind == 1 && best_dts_mode() == 2) return; /* DTS sound Off: the TV does with it whatever it can, nothing here steps in */
@@ -1151,10 +1266,15 @@ static void dts_tick(void) {
   if (!unsup && !aud_bad(t)) return;
   const char *want = aud_want();
   int pick = -1, score = -1;
-  for (int i = 0; i < n && P.dts.switches < 4; i++) { if (i == ci || aud_bad(&ts[i])) continue; /* (tracks the TV doesn't name: a few tries at most) */
-    int sc = (*want && lang_match(ts[i].lang, want)) ? 2 : (t->lang[0] && !strcasecmp(ts[i].lang, t->lang)) ? 1 : 0; if (sc > score) { score = sc; pick = i; } }
+  for (int i = 0; i < n && P.dts.switches < 4; i++) {
+    if (i == ci || aud_bad(&ts[i])) continue;
+    int comm = aud_is_commentary(ts[i].name);
+    int sc = (*want && lang_match(ts[i].lang, want)) ? (comm ? 3 : 4) : (t->lang[0] && lang_match(ts[i].lang, t->lang)) ? (comm ? 1 : 2) : 0;
+    if (sc > score) { score = sc; pick = i; }
+  }
   const char *what = kind == 2 ? "TrueHD" : "DTS";
-  if (pick >= 0) {
+  /* Do not silently switch to a different language (score == 0) when we can convert the wanted/current track instead. */
+  if (pick >= 0 && (score > 0 || !hls_conv_available())) {
     char lb[32], msg[160]; aud_label(&ts[pick], lb, sizeof lb);
     snprintf(msg, sizeof msg, "%s", kind == 2 ? T1("Playing the {t} track: this TV can’t play TrueHD", "t", lb) : T1("Playing the {t} track: this TV can’t play DTS", "t", lb));
     fprintf(stderr, "[dts] path b: %s track %d (%s) can't play here%s, track %d (%s %s) instead\n", what, ci, t->codec, unsup ? " (error 200)" : "", pick, ts[pick].codec, ts[pick].lang);
@@ -1162,6 +1282,12 @@ static void dts_tick(void) {
     return;
   }
   if (dts_convert(ci, unsup ? "error 200" : "known")) return;
+  if (pick >= 0) {
+    char lb[32], msg[160]; aud_label(&ts[pick], lb, sizeof lb);
+    snprintf(msg, sizeof msg, "%s", kind == 2 ? T1("Playing the {t} track: this TV can’t play TrueHD", "t", lb) : T1("Playing the {t} track: this TV can’t play DTS", "t", lb));
+    P.autoAudDone = 1; set_audio(ts[pick].idx); P.dts.switches++; if (!P.dts.said) { P.dts.said = 1; toast(msg, 4000, NULL); }
+    return;
+  }
   P.dts.gaveUp = 1;
   fprintf(stderr, "[dts] path c: only %s here (track %d, %s)%s: no track this TV plays\n", what, ci, t->codec, unsup ? ", error 200" : "");
   toast(T("This TV can’t play this video’s sound (DTS or TrueHD)"), 6000, NULL);
@@ -1814,23 +1940,32 @@ static void tray_data(void) {
     x = col_add(cd, 4); x->tool = 1; snprintf(x->lb, 200, "%s", T("Adjust")); snprintf(x->sub, 120, "%s", T("While you watch")); snprintf(x->u, 1024, "dlyopen"); /* the small card at the top: the film stays in view */
     x = col_add(cd, 4); x->tool = 1; x->d = 0; snprintf(x->lb, 200, "%s", T("Reset")); snprintf(x->u, 1024, "dly"); }
     if (P.isTrailer) { /* one list: Off + the languages */ TCol *m = c1; for (int i = 0; i < c2->n; i++) if (c2->items[i].k == 4) { TItem *y = col_add(m, 4); *y = c2->items[i]; } free(c2->items); P.tray.cols[1] = P.tray.cols[2]; P.tray.cols[2] = P.tray.cols[3]; memset(&P.tray.cols[3], 0, sizeof P.tray.cols[3]); P.tray.ncols = 3; }
-  } else if (t.kind == 3 && P.dts.conv) { snprintf(P.tray.title, 300, "%s", T("Audio")); MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16), on = P.dts.convOrd;
+  } else if (t.kind == 3 && P.dts.conv) { snprintf(P.tray.title, 300, "%s", T("Audio")); MkvAudio ma[AUD_MAX]; int m = mkv ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0, on = P.dts.convOrd;
     /* converted here: the file's own tracks (another one is converted from the same moment) */
-    if (on < 0) for (int i = 0; i < m; i++) if (aud_kind(ma[i].codec)) { on = i; break; }
-    /* (with the picture converted too: every track the stream can carry, the ones this TV can't decode as Dolby Digital) */
-    for (int i = 0; i < m; i++) { int asIs = P.dts.dv && !mkv_aud_bad(&ma[i]) && aud_copyable(ma[i].codec); if (!asIs && !aud_kind(ma[i].codec)) continue;
+    if (on < 0) for (int i = 0; i < m; i++) if (aud_convertible(ma[i].codec)) { on = i; break; }
+    /* every track the stream can carry as it is (AC3 / EAC3 / AAC... the English one among them), and the ones this TV can't decode as Dolby Digital */
+    for (int i = 0; i < m; i++) { int asIs = !mkv_aud_bad(&ma[i]) && aud_copyable(ma[i].codec); if (!asIs && !aud_convertible(ma[i].codec)) continue;
       TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); const char *ln = lang_name(ma[i].lang);
       if (*ln) snprintf(x->lb, 200, "%s", ln); else if (ma[i].lang[0]) snprintf(x->lb, 200, "%s", ma[i].lang); else { char k[8]; snprintf(k, sizeof k, "%d", i + 1); snprintf(x->lb, 200, "%s %s", T("Audio"), k); }
       if (asIs) { VidTrack v; memset(&v, 0, sizeof v); snprintf(v.codec, sizeof v.codec, "%s", ma[i].codec); v.channels = ma[i].channels; aud_label(&v, x->sub, 120); }
       else snprintf(x->sub, 120, "%s", ma[i].channels >= 6 ? T("Dolby Digital 5.1 (converted)") : T("Dolby Digital 2.0 (converted)"));
       x->i = 1000 + i; x->on = i == on; }
-    if (!P.tray.n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", T("Dolby Digital 5.1 (converted)")); x->i = 1000 + on; x->on = 1; }
-  } else if (t.kind == 3) { snprintf(P.tray.title, 300, "%s", T("Audio")); VidTrack ts[16]; int n = aud_list(ts, 16); int sel = P.curAud >= 0 ? P.curAud : video_audio_current();
+    if (!P.tray.n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); snprintf(x->lb, 200, "%s", P.dts.copyA ? (P.dts.outDesc[0] ? P.dts.outDesc : T("Audio")) : T("Dolby Digital 5.1 (converted)")); x->i = 1000 + on; x->on = 1; }
+  } else if (t.kind == 3) { snprintf(P.tray.title, 300, "%s", T("Audio")); VidTrack ts[AUD_MAX]; int tvToMkv[AUD_MAX]; uint32_t matchedMask = 0; int n = aud_list_ex(ts, AUD_MAX, tvToMkv, &matchedMask); int sel = P.curAud >= 0 ? P.curAud : video_audio_current();
     /* the language is the name; the format (AC3 5.1, EAC3 Atmos...) the line under it */
     for (int i = 0; i < n; i++) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); const char *ln = lang_name(ts[i].lang);
       if (*ln) snprintf(x->lb, 200, "%s", ln); else if (ts[i].lang[0]) snprintf(x->lb, 200, "%s", ts[i].lang); else { char k[8]; snprintf(k, sizeof k, "%d", i + 1); snprintf(x->lb, 200, "%s %s", T("Audio"), k); }
-      if (ts[i].name[0] && strcmp(ts[i].name, x->lb)) snprintf(x->sub, 120, "%s", ts[i].name); x->i = ts[i].idx; x->on = ts[i].idx == sel; }
-    if (!n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 0); snprintf(x->lb, 200, "%s", T("None")); }
+      if (ts[i].name[0] && strcmp(ts[i].name, x->lb)) snprintf(x->sub, 120, "%s", ts[i].name); else if (ts[i].codec[0]) aud_label(&ts[i], x->sub, 120); x->i = ts[i].idx; x->on = ts[i].idx == sel; }
+    /* the file's tracks the TV left out of its list (webOS 25 omits DTS / TrueHD / Opus / FLAC...): converted on choosing */
+    if (mkv && mkv_listed(mkv) && !P.isTrailer && !P.isHls && !strncmp(P.url, "http", 4) && hls_conv_available()) {
+      MkvAudio ma[AUD_MAX]; int m = mkv_audio_tracks(mkv, ma, AUD_MAX);
+      for (int j = 0; j < m && j < 32; j++) { if (matchedMask & (1u << j)) continue; if (!aud_convertible(ma[j].codec)) continue;
+        TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 4); const char *ln = lang_name(ma[j].lang);
+        if (*ln) snprintf(x->lb, 200, "%s", ln); else if (ma[j].lang[0]) snprintf(x->lb, 200, "%s", ma[j].lang); else { char k[8]; snprintf(k, sizeof k, "%d", j + 1); snprintf(x->lb, 200, "%s %s", T("Audio"), k); }
+        VidTrack v; memset(&v, 0, sizeof v); snprintf(v.codec, sizeof v.codec, "%s", ma[j].codec); v.channels = ma[j].channels; char lb[32]; aud_label(&v, lb, sizeof lb);
+        snprintf(x->sub, 120, "%s \xc2\xb7 %s", lb, ma[j].channels >= 6 || aud_codec_family(ma[j].codec) == AUD_FAM_TRUEHD ? T("Dolby Digital 5.1 (converted)") : T("Dolby Digital 2.0 (converted)")); x->i = 1000 + j; x->on = 0; }
+    }
+    if (!P.tray.n) { TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 0); snprintf(x->lb, 200, "%s", T("None")); }
   } else if (t.kind == 6) { snprintf(P.tray.title, 300, "%s", T("Channels")); /* the line-up: a card each, the one playing marked */
     for (int i = 0; i < live_lineup_n() && P.tray.n < MAXROW; i++) { const LiveCh *c = live_lineup_item(i); TItem *x = add_item(P.tray.row, &P.tray.n, MAXROW, 2);
       snprintf(x->lb, 200, "%s", c->name); snprintf(x->th, 512, "%s", c->poster); x->i = i; x->on = !strcmp(c->id, P.id); }
@@ -1917,14 +2052,16 @@ static void choose(TItem *it) {
       if (k < 0 || k >= n || strncmp(l[k].url, it->u, sizeof it->u - 1)) for (k = 0; k < n && strncmp(l[k].url, it->u, sizeof it->u - 1); k++) ; /* (the row keeps as much of the address as fits) */
       if (k < n) { set_ext_sub(it->ls, &l[k]); show_pref_sub(); } }
   } else if (it->k == 4 && P.tray.kind == 3 && it->i >= 1000) { int ord = it->i - 1000; /* another track converted, from here */
-    { MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16); if (ord >= 0 && ord < m) show_pref_aud(ma[ord].lang, NULL); }
+    P.userPickedAud = 1; P.autoAudDone = 1;
+    { MkvAudio ma[AUD_MAX]; int m = mkv ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0; if (ord >= 0 && ord < m) show_pref_aud(ma[ord].lang, NULL); }
+    if (!P.dts.conv && ord >= 0) { if (!dts_convert_mkv(ord, "chosen by viewer")) toast(T("This TV can’t play this video’s sound (DTS or TrueHD)"), 4000, NULL); close_tray(); return; } /* a track the TV left out of its list: converted from here */
     if (P.dts.conv == 2 && ord != P.dts.convOrd && ord >= 0) { P.dts.convOrd = ord; P.dts.conv = 1; P.dts.convAt = video_time(); P.dts.convT0 = now_();
       int fl = conv_flags(ord); P.dts.copyA = !!(fl & HC_COPYAUDIO);
       video_unload(); P.live = 0; P.liveT0 = 0; hls_conv_start(P.url, ord, fl); fprintf(stderr, "[dts] audio track %d instead (%s)\n", ord, P.dts.copyA ? "copied" : "converted"); }
     render_tray(0); }
   else if (it->k == 4 && P.tray.kind == 3 && it->i == (P.curAud >= 0 ? P.curAud : video_audio_current())) { /* the track that already plays (the only one, often): nothing to switch, the tray closes; still the show's choice from now on (from Android TV's 10c87a66) */
-    P.autoAudDone = 1; { VidTrack ts[16]; int n = video_audio_tracks(ts, 16); for (int i = 0; i < n; i++) if (ts[i].idx == it->i) show_pref_aud(ts[i].lang, ts[i].name); } fprintf(stderr, "[audio] the track playing chosen again: the tray closes\n"); close_tray(); }
-  else if (it->k == 4 && P.tray.kind == 3) { P.autoAudDone = 1; set_audio(it->i); { VidTrack ts[16]; int n = video_audio_tracks(ts, 16); for (int i = 0; i < n; i++) if (ts[i].idx == it->i) show_pref_aud(ts[i].lang, ts[i].name); } render_tray(0); }
+    P.autoAudDone = 1; P.userPickedAud = 1; { VidTrack ts[AUD_MAX]; int n = aud_list(ts, AUD_MAX); for (int i = 0; i < n; i++) if (ts[i].idx == it->i) show_pref_aud(ts[i].lang, ts[i].name); } fprintf(stderr, "[audio] the track playing chosen again: the tray closes\n"); close_tray(); }
+  else if (it->k == 4 && P.tray.kind == 3) { P.autoAudDone = 1; P.userPickedAud = 1; set_audio(it->i); { VidTrack ts[AUD_MAX]; int n = aud_list(ts, AUD_MAX); for (int i = 0; i < n; i++) if (ts[i].idx == it->i) show_pref_aud(ts[i].lang, ts[i].name); } render_tray(0); }
   else if (it->k == 2 && P.tray.kind == 6) { const LiveCh *c = live_lineup_item(it->i); if (c && strcmp(c->id, P.id)) { close_tray(); Item t; live_item(c, &t); live_start(&t, NULL, 0, 1); } else close_tray(); } /* a channel: switched to (the picture stays until it is found) */
   else if (it->k == 2 && it->hid) { spoil_reveal(js_str(it->v, "id", "")); it->hid = 0; sound_play(SND_TOGGLE); } /* a hidden episode: OK shows it first (its blur fading off) */
   else if (it->k == 2) { /* an episode: its sources, right here */
@@ -2165,12 +2302,16 @@ static void relay_drop(void) { if (P.relay[0]) hproxy_tap_off(P.relay); P.relay[
 static void dts_defer_tick(void) {
   if (P.dts.conv) { P.dts.deferUntil = 0; return; } /* (started meanwhile, from the file's head) */
   int listed = mkv_listed(mkv); if (!listed && mkv_state(mkv) != MKV_FALLBACK && now_() < P.dts.deferUntil) return;
-  P.dts.deferUntil = 0; MkvAudio ma[16]; int m = listed ? mkv_audio_tracks(mkv, ma, 16) : 0, playable = 0, first = -1;
-  for (int i = 0; i < m; i++) { VidTrack v; memset(&v, 0, sizeof v); snprintf(v.codec, sizeof v.codec, "%s", ma[i].codec); if (!aud_bad(&v)) playable = 1; else if (first < 0) first = i; }
-  fprintf(stderr, "[dts] the file's sound: %d track(s), %s\n", m, !m ? "not read: the TV tries it" : playable ? "one plays here: the TV loads it" : "none plays here");
-  if (m && !playable && first >= 0) { const char *want = aud_want(); int ord = first; /* the track in the language wanted (this show's own, else the settings'), else the first */
+  P.dts.deferUntil = 0; MkvAudio ma[AUD_MAX]; int m = listed ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0, playable = 0, first = -1;
+  for (int i = 0; i < m; i++) { if (!mkv_aud_bad(&ma[i])) playable = 1; else if (first < 0) first = i; }
+  /* the wanted language decides, not any track at all: a playable foreign dub or a commentary beside an English TrueHD / DTS main track would otherwise leave English silent */
+  const char *want = m ? wanted_aud_lang(ma, m) : ""; int wantPlay = 0, wantBad = -1;
+  if (*want) for (int i = 0; i < m; i++) if (lang_match(ma[i].lang, want) && !aud_is_commentary(ma[i].name)) { if (!mkv_aud_bad(&ma[i])) wantPlay = 1; else if (wantBad < 0 && aud_convertible(ma[i].codec)) wantBad = i; }
+  fprintf(stderr, "[dts] the file's sound: %d track(s), %s%s%s\n", m, !m ? "not read: the TV tries it" : playable ? "one plays here" : "none plays here", *want ? ", wanted " : "", *want ? (wantPlay ? "plays" : wantBad >= 0 ? "converted" : "absent") : "");
+  if (m && !wantPlay && wantBad >= 0 && best_dts_mode() != 2) { if (dts_convert_mkv(wantBad, "known before loading")) return; }
+  else if (m && !playable && first >= 0) { int ord = first; /* the track in the language wanted (this show's own, else the settings'), else the first */
     if (*want) for (int i = 0; i < m; i++) if (lang_match(ma[i].lang, want)) { ord = i; break; }
-    if (dts_convert(ord, "known before loading")) return; }
+    if (dts_convert_mkv(ord, "known before loading")) return; }
   if (listed && dv7_convert("known before loading")) return;
   video_load(play_url());
 }
@@ -2248,7 +2389,7 @@ static void prepare(const char *vid, double startAt, int keepSubs) {
   cJSON *meta = P.meta; P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear();
   char id[SB_ID]; snprintf(id, sizeof id, "%s", P.id); char name[256]; snprintf(name, sizeof name, "%s", P.name); char poster[512]; snprintf(poster, sizeof poster, "%s", P.poster); char bg[512]; snprintf(bg, sizeof bg, "%s", P.bg); char logo[512]; snprintf(logo, sizeof logo, "%s", P.logo); unsigned subReq = P.subReq, adxReq = P.adxReq;
   char v[SB_VID]; snprintf(v, sizeof v, "%s", vid && *vid ? vid : id);
-  sync_stop(0); memset(&P, 0, sizeof P); sub_reset(); P.subReq = subReq; P.adxReq = adxReq; P.open = 1; P.openedAt = now_(); P.seekT = -1; P.curAud = -1; snprintf(P.curSub, sizeof P.curSub, "off");
+  sync_stop(0); memset(&P, 0, sizeof P); sub_reset(); P.subReq = subReq; P.adxReq = adxReq; P.open = 1; P.openedAt = now_(); P.seekT = -1; P.curAud = -1; P.restoreAud = -1; snprintf(P.curSub, sizeof P.curSub, "off");
   snprintf(P.type, sizeof P.type, "%s", type); snprintf(P.id, sizeof P.id, "%s", id); snprintf(P.vid, sizeof P.vid, "%s", v); if (aud_original_mode()) (void)tmdb_orig_lang(P.id); /* (Original audio: its language on its way while the film loads) */ snprintf(P.name, sizeof P.name, "%s", name); snprintf(P.poster, sizeof P.poster, "%s", poster); snprintf(P.bg, sizeof P.bg, "%s", bg); snprintf(P.logo, sizeof P.logo, "%s", logo);
   P.meta = meta; P.ext = keep; P.nExt = nkeep; P.adx = keepA; P.nAdx = nkeepA; P.startAt = startAt; aspect_load(); set_status(""); if (!again) plRate = 1; video_set_rate(again ? plRate : 1); /* (the speed: kept for the next episode, 1x for a new title) */
   if (!strcmp(P.type, "series")) { const char *c = strrchr(P.vid, ':'); if (c && c > P.vid) { const char *q = c - 1; while (q > P.vid && *q != ':') q--; if (*q == ':') { P.season = atoi(q + 1); P.episode = atoi(c + 1); } } } /* known from the id, the metadata or not */
@@ -2421,15 +2562,19 @@ char *player_cast_tracks(void) {
       cJSON_AddStringToObject(o, "id", id); cJSON_AddStringToObject(o, "label", lb); cJSON_AddStringToObject(o, "lang", e->lang); cJSON_AddStringToObject(o, "from", e->addon[0] ? e->addon : "OpenSubtitles"); cJSON_AddItemToArray(sl, o);
       if (P.pick.list == li && !strncmp(P.curSub, "ext:", 4) && !strcmp(P.curSub + 4, e->url)) snprintf(cur, sizeof cur, "%s", id); } }
   cJSON_AddStringToObject(j, "sub", cur);
-  if (P.dts.conv) { MkvAudio ma[16]; int m = mkv ? mkv_audio_tracks(mkv, ma, 16) : 0;
+  if (P.dts.conv) { MkvAudio ma[AUD_MAX]; int m = mkv ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0;
     for (int i = 0; i < m; i++) { cJSON *o = cJSON_CreateObject(); snprintf(id, sizeof id, "conv:%d", i); const char *ln = lang_name(ma[i].lang); snprintf(lb, sizeof lb, "%s", *ln ? ln : ma[i].lang[0] ? ma[i].lang : T("Audio"));
       cJSON_AddStringToObject(o, "id", id); cJSON_AddStringToObject(o, "label", lb); cJSON_AddStringToObject(o, "lang", ma[i].lang); cJSON_AddItemToArray(al, o); }
     snprintf(id, sizeof id, "conv:%d", P.dts.convOrd); cJSON_AddStringToObject(j, "aud", id); }
-  else { VidTrack ts[16]; int n = aud_list(ts, 16), sel = P.curAud >= 0 ? P.curAud : video_audio_current();
+  else { VidTrack ts[AUD_MAX]; int tvToMkv[AUD_MAX]; uint32_t mm = 0; int n = aud_list_ex(ts, AUD_MAX, tvToMkv, &mm), sel = P.curAud >= 0 ? P.curAud : video_audio_current();
     for (int i = 0; i < n; i++) { cJSON *o = cJSON_CreateObject(); snprintf(id, sizeof id, "%d", ts[i].idx); const char *ln = lang_name(ts[i].lang);
       if (*ln) snprintf(lb, sizeof lb, "%s", ln); else if (ts[i].lang[0]) snprintf(lb, sizeof lb, "%s", ts[i].lang); else snprintf(lb, sizeof lb, "%s %d", T("Audio"), i + 1);
       if (ts[i].name[0] && strcmp(ts[i].name, lb)) { size_t L = strlen(lb); snprintf(lb + L, sizeof lb - L, " · %s", ts[i].name); }
       cJSON_AddStringToObject(o, "id", id); cJSON_AddStringToObject(o, "label", lb); cJSON_AddStringToObject(o, "lang", ts[i].lang); cJSON_AddItemToArray(al, o); }
+    if (mkv && mkv_listed(mkv) && !P.isTrailer && !P.isHls && !strncmp(P.url, "http", 4) && hls_conv_available()) { MkvAudio ma[AUD_MAX]; int m = mkv_audio_tracks(mkv, ma, AUD_MAX); /* (the file's tracks the TV left out: converted on picking) */
+      for (int k = 0; k < m && k < 32; k++) { if ((mm & (1u << k)) || !aud_convertible(ma[k].codec)) continue; cJSON *o = cJSON_CreateObject(); snprintf(id, sizeof id, "conv:%d", k); const char *ln = lang_name(ma[k].lang);
+        snprintf(lb, sizeof lb, "%s · %s", *ln ? ln : ma[k].lang[0] ? ma[k].lang : T("Audio"), ma[k].channels >= 6 ? T("Dolby Digital 5.1 (converted)") : T("Dolby Digital 2.0 (converted)"));
+        cJSON_AddStringToObject(o, "id", id); cJSON_AddStringToObject(o, "label", lb); cJSON_AddStringToObject(o, "lang", ma[k].lang); cJSON_AddItemToArray(al, o); } }
     snprintf(id, sizeof id, "%d", sel); cJSON_AddStringToObject(j, "aud", id); }
   cJSON_AddNumberToObject(j, "delay", (int)lround(P.subDelay * 1000));
   cJSON_AddNumberToObject(j, "canSync", !strncmp(P.curSub, "ext:", 4) && !P.isTrailer);
@@ -2447,11 +2592,12 @@ void player_cast_track(const char *kind, const char *id, int ms) {
     else if (!strncmp(id, "ext1:", 5) || !strncmp(id, "ext2:", 5)) { int li = id[3] - '0', k = atoi(id + 5); const SubEntry *l = li == 1 ? P.ext : P.adx; int n = li == 1 ? P.nExt : P.nAdx; if (k >= 0 && k < n) set_ext_sub(li, &l[k]); }
     show_pref_sub(); refresh_tray(4); return; }
   if (!strcmp(kind, "audio")) {
-    if (!strncmp(id, "conv:", 5)) { int ord = atoi(id + 5);
-      { MkvAudio ma[16]; int m = mkv ? mkv_audio_tracks(mkv, ma, 16) : 0; if (ord >= 0 && ord < m) show_pref_aud(ma[ord].lang, NULL); } /* (as the tray's pick) */
-      if (P.dts.conv == 2 && ord != P.dts.convOrd && ord >= 0) { P.dts.convOrd = ord; P.dts.conv = 1; P.dts.convAt = video_time(); P.dts.convT0 = now_();
+    if (!strncmp(id, "conv:", 5)) { int ord = atoi(id + 5); P.userPickedAud = 1; P.autoAudDone = 1;
+      { MkvAudio ma[AUD_MAX]; int m = mkv ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0; if (ord >= 0 && ord < m) show_pref_aud(ma[ord].lang, NULL); } /* (as the tray's pick) */
+      if (!P.dts.conv && ord >= 0) dts_convert_mkv(ord, "chosen on the phone");
+      else if (P.dts.conv == 2 && ord != P.dts.convOrd && ord >= 0) { P.dts.convOrd = ord; P.dts.conv = 1; P.dts.convAt = video_time(); P.dts.convT0 = now_();
         int fl = conv_flags(ord); P.dts.copyA = !!(fl & HC_COPYAUDIO); video_unload(); P.live = 0; P.liveT0 = 0; hls_conv_start(P.url, ord, fl); fprintf(stderr, "[dts] audio track %d instead (phone)\n", ord); } }
-    else { int ai = atoi(id); P.autoAudDone = 1; set_audio(ai); VidTrack ts[16]; int n = video_audio_tracks(ts, 16); for (int i = 0; i < n; i++) if (ts[i].idx == ai) show_pref_aud(ts[i].lang, ts[i].name); }
+    else { int ai = atoi(id); P.autoAudDone = 1; P.userPickedAud = 1; set_audio(ai); VidTrack ts[AUD_MAX]; int n = aud_list(ts, AUD_MAX); for (int i = 0; i < n; i++) if (ts[i].idx == ai) show_pref_aud(ts[i].lang, ts[i].name); }
     refresh_tray(3); }
 }
 /* a torrent's peers and speed as the player's corner shows them ("" when none), for a phone's remote */
@@ -2487,7 +2633,7 @@ static void ctx_playing(void) { char info[96]; player_cast_info(info, sizeof inf
   char ext[8] = "?"; if (dot && q - dot > 0 && q - dot < 6) { int k = 0; for (const char *x = dot; x < q && k < 6; x++) if (isalnum((unsigned char)*x)) ext[k++] = (char)tolower((unsigned char)*x); ext[k] = 0; if (!k) snprintf(ext, sizeof ext, "?"); }
   char more[160] = ""; size_t mk = 0; int el = 0, dv = mkv ? mkv_dovi(mkv, &el) : -1; /* (what the file holds against what the TV gets: its Dolby Vision, a conversion, the relay) */
   if (dv > 0) mk += (size_t)snprintf(more + mk, sizeof more - mk, " \xc2\xb7 file DV P%d%s", dv, el ? " with EL" : "");
-  if (P.dts.conv == 2) mk += (size_t)snprintf(more + mk, sizeof more - mk, " \xc2\xb7 converted here: %s%s", P.dts.dv == 7 ? "picture DV 7 as 8.1, " : P.dts.dv ? "picture as it is, " : "", P.dts.copyA ? "sound copied" : P.dts.outDesc[0] ? P.dts.outDesc : "sound as AC3");
+  if (P.dts.conv == 2) mk += (size_t)snprintf(more + mk, sizeof more - mk, " \xc2\xb7 converted here: %s%s", P.dts.dv == 7 ? "picture DV 7 as 8.1, " : P.dts.dvStrip ? "picture HDR10 base (DV stripped), " : P.dts.dv ? "picture as it is, " : "", P.dts.copyA ? "sound copied" : P.dts.outDesc[0] ? P.dts.outDesc : "sound as AC3");
   if (mk < sizeof more && P.relay[0]) mk += (size_t)snprintf(more + mk, sizeof more - mk, " \xc2\xb7 %s", P.relayOff ? "relay failed, straight" : "through the relay");
   crashrep_ctx("playing", "%s \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %s%s", kind, ext, info[0] ? info : "?", src, more); }
 /* a film's whole run for the reports ("[ctx] film ..."), at its end: how long, its bitrate against the link, stalls, the
@@ -2504,7 +2650,7 @@ static void film_ctx(void) { if (!P.open || P.isTrailer || !P.started) return; e
   char dvs[96], dtss[120]; { int el = 0, dv = mkv ? mkv_dovi(mkv, &el) : -1;
     if (dv < 0) snprintf(dvs, sizeof dvs, "dv file ?"); else if (!dv) snprintf(dvs, sizeof dvs, "dv none");
     else snprintf(dvs, sizeof dvs, "dv file P%d%s, %s", dv, el ? "+EL" : "", P.dts.dv == 7 ? "converted 7 to 8.1" : P.dts.dv ? "kept as it is through HLS" : "played as the file has it"); }
-  { MkvAudio ma[16]; int m = mkv && mkv_listed(mkv) ? mkv_audio_tracks(mkv, ma, 16) : -1, has = 0; for (int i = 0; i < m; i++) if (aud_kind(ma[i].codec)) has = 1;
+  { MkvAudio ma[AUD_MAX]; int m = mkv && mkv_listed(mkv) ? mkv_audio_tracks(mkv, ma, AUD_MAX) : -1, has = 0; for (int i = 0; i < m; i++) if (aud_kind(ma[i].codec)) has = 1;
     const char *fate = P.dts.conv && !P.dts.copyA ? "converted here" : P.dts.gaveUp ? "could not play (conversion failed)" : P.dts.switches ? "switched to another track" : "played by the TV";
     if (m < 0) snprintf(dtss, sizeof dtss, "dts file ?"); else if (!has) snprintf(dtss, sizeof dtss, "dts none");
     else snprintf(dtss, sizeof dtss, "dts/truehd in the file, %s%s%s", fate, P.dts.conv && !P.dts.copyA && P.dts.outDesc[0] ? " to " : "", P.dts.conv && !P.dts.copyA ? P.dts.outDesc : ""); }
@@ -2563,14 +2709,14 @@ static void play_av(char *hdr, size_t hc, char *codec, size_t cc, char *chs, siz
   hdr[0] = codec[0] = chs[0] = 0;
   { char vh[32]; if (video_hdr(vh, sizeof vh) && vh[0] && strcasecmp(vh, "none")) snprintf(hdr, hc, "%s", !strncasecmp(vh, "dolby", 5) || !strncmp(vh, "DV", 2) ? "Dolby Vision" : vh); }
   if (!hdr[0]) { char h2[32]; hdr_of(P.sname, h2, sizeof h2); snprintf(hdr, hc, "%s%s", !strncmp(h2, "DV", 2) ? "Dolby Vision" : h2, !strncmp(h2, "DV", 2) ? h2 + 2 : ""); }
-  { VidTrack ts[16]; int nt = aud_list(ts, 16), sel = P.curAud >= 0 ? P.curAud : video_audio_current(); /* (aud_list: the codec and channels from the file where the TV leaves them out) */
+  { VidTrack ts[AUD_MAX]; int nt = aud_list(ts, AUD_MAX), sel = P.curAud >= 0 ? P.curAud : video_audio_current(); /* (aud_list: the codec and channels from the file where the TV leaves them out) */
     for (int i = 0; i < nt; i++) if (ts[i].idx == sel) { const char *c = ts[i].codec; if (!strncmp(c, "A_", 2)) c += 2; /* (the file's names: A_EAC3, A_DTS...) */
       const char *nm = !strcasecmp(c, "eac3") || !strcasecmp(c, "ec-3") || !strcasecmp(c, "e-ac-3") ? "EAC3" : !strcasecmp(c, "ac3") || !strcasecmp(c, "ac-3") ? "AC3" : !strcasecmp(c, "dts-hd") || !strncasecmp(c, "dts/ma", 6) ? "DTS-HD MA" : !strcasecmp(c, "dts-x") ? "DTS:X" : !strncasecmp(c, "dts", 3) ? "DTS" : !strcasecmp(c, "truehd") ? "TrueHD" : !strncasecmp(c, "aac", 3) || !strncasecmp(c, "mp4a", 4) ? "AAC" : !strcasecmp(c, "opus") ? "Opus" : !strcasecmp(c, "flac") ? "FLAC" : "";
       if (*nm) { int ch = ts[i].channels; snprintf(codec, cc, "%s%s", nm, strcasestr(ts[i].name, "atmos") ? " Atmos" : ""); snprintf(chs, sc, "%s", ch >= 8 ? "7.1" : ch >= 6 ? "5.1" : ch == 2 ? "2.0" : ""); } break; } }
   if (!codec[0]) { char au[48]; audio_of(P.sname, au, sizeof au); snprintf(codec, cc, "%s", au); char *sp = strrchr(codec, ' '); if (sp && sp[1] >= '0' && sp[1] <= '9' && sp[2] == '.') { snprintf(chs, sc, "%s", sp + 1); *sp = 0; } }
   /* the sound converted here (hproxy): the file's codec, then what the TV gets, as Stats for nerds says it ("DTS → AC3");
      the channels the TV gets. A track only copied (a Dolby Vision conversion) is said as it is */
-  if (P.dts.conv == 2 && !P.dts.copyA && mkv) { MkvAudio ma[16]; int m = mkv_audio_tracks(mkv, ma, 16); const MkvAudio *o = NULL;
+  if (P.dts.conv == 2 && !P.dts.copyA && mkv) { MkvAudio ma[AUD_MAX]; int m = mkv_audio_tracks(mkv, ma, AUD_MAX); const MkvAudio *o = NULL;
     for (int i = 0; i < m; i++) if (ma[i].n == P.dts.convOrd) o = &ma[i]; if (!o && P.dts.convOrd >= 0 && P.dts.convOrd < m) o = &ma[P.dts.convOrd];
     if (o) { const char *k = o->codec, *nm = !strncmp(k, "A_DTS", 5) ? "DTS" : !strncmp(k, "A_TRUEHD", 8) ? "TrueHD" : !strncmp(k, "A_EAC3", 6) ? "EAC3" : !strncmp(k, "A_AC3", 5) ? "AC3" : !strncmp(k, "A_AAC", 5) ? "AAC" : !strncmp(k, "A_OPUS", 6) ? "Opus" : !strncmp(k, "A_FLAC", 6) ? "FLAC" : k + (strncmp(k, "A_", 2) ? 0 : 2);
       char out[16]; snprintf(out, sizeof out, "%s", P.dts.outDesc[0] ? P.dts.outDesc : "AC3"); char *sp = strchr(out, ' '); if (sp) { *sp = 0; if (sp[1]) snprintf(chs, sc, "%s", sp + 1); }
@@ -2584,7 +2730,7 @@ static void info_update(void) {
   snprintf(key, sizeof key, "%s|%d|%d%s|%s|%d|%s|%s%s|%s", P.res ? P.res : "", P.curAud, P.pick.list, P.pick.addon, P.sizeTxt, P.nEmb, hdr, codec, chs, P.curSub); /* (the subtitle last: a long address must not push the rest out of the key) */ if (!strcmp(key, P.infoKey)) return;
   int first = !P.infoKey[0]; snprintf(P.infoKey, sizeof P.infoKey, "%s", key);
   char fmt[96]; snprintf(fmt, sizeof fmt, "%s%s%s", hdr, hdr[0] && codec[0] ? " · " : "", codec); /* the page's "  ·  " collapses to one space each side */
-  char aud[96] = ""; { VidTrack ts[16]; int nt = aud_list(ts, 16); int sel = P.curAud >= 0 ? P.curAud : video_audio_current(); for (int i = 0; i < nt; i++) if (ts[i].idx == sel) { const char *ln = lang_name(ts[i].lang); snprintf(aud, sizeof aud, "%s", *ln ? ln : ts[i].name); } }
+  char aud[96] = ""; { VidTrack ts[AUD_MAX]; int nt = aud_list(ts, AUD_MAX); int sel = P.curAud >= 0 ? P.curAud : video_audio_current(); for (int i = 0; i < nt; i++) if (ts[i].idx == sel) { const char *ln = lang_name(ts[i].lang); snprintf(aud, sizeof aud, "%s", *ln ? ln : ts[i].name); } }
   if (chs[0]) { size_t l = strlen(aud); snprintf(aud + l, sizeof aud - l, "%s%s", l ? " " : "", chs); }
   char sub[140] = "";
   if (!strncmp(P.curSub, "emb:", 4)) { int nn = atoi(P.curSub + 4); for (int i = 0; i < P.nEmb; i++) if (P.emb[i].idx == nn) { char lb[120]; emb_label(i, lb, sizeof lb); snprintf(sub, sizeof sub, "%s · %s", lb, T("In the file")); } }
@@ -2733,6 +2879,16 @@ void player_away(int behind) {
   if (!behind) { if (awayHold && P.open && !P.closing && paused()) show_osd(1); awayHold = 0; return; }
   if (!P.open || P.closing) return;
   awayHold = 1; if (!paused() && video_state() == VID_PLAYING) { video_pause(); save_progress(1); fprintf(stderr, "[player] behind another app: paused at %.0f s\n", video_time()); } }
+/* the stream lost mid-film: what the TV said, the moment and track kept, and the same stream again */
+static int is_net_err(const char *tv) { return tv && (strstr(tv, "Network") || tv_code(tv, 300, 399)); }
+static void net_save_pos(void) {
+  if (P.lastPos > 1) P.startAt = P.lastPos;
+  if (!P.dts.conv) { int a = P.curAud >= 0 ? P.curAud : video_audio_current(); if (a >= 0) P.restoreAud = a; }
+  P.didResume = 0; P.live = 0; P.liveT0 = 0; P.errAt = 0; }
+static void net_reload(void) {
+  if (P.dts.conv) { video_unload(); hls_conv_stop(); P.dts.conv = 1; P.dts.convAt = P.startAt; P.dts.convT0 = now_(); hls_conv_start(P.url, P.dts.convOrd, conv_flags(P.dts.convOrd));
+    fprintf(stderr, "[player] the conversion again from %.0f s\n", P.startAt); return; }
+  fprintf(stderr, "[player] the stream again from %.0f s\n", P.startAt); video_load(play_url()); tv_text_again(); }
 void player_tick(float dt) {
   speed_tick(); taste_watch_tick(dt);
   if (awayHold && (!P.open || P.closing)) awayHold = 0;
@@ -2781,12 +2937,29 @@ void player_tick(float dt) {
       P.chapWant = 0; P.mp4Asked = 1; mp4_chapters(P.url, on_mp4_chapters, NULL); }
     else if (n >= 0) { P.chapWant = 0; PlayerChapter pc[64]; for (int i = 0; i < n; i++) { snprintf(pc[i].name, sizeof pc[i].name, "%s", mc[i].name); pc[i].s = mc[i].s; pc[i].e = mc[i].e < 0 ? dur() : mc[i].e; } player_chapters(P.url, pc, n); } }
   chap_generate();
-  if (P.dts.conv == 2 && !P.failed && (vs == VID_ERROR || (!video_live() && now_() - P.dts.convT0 > 25))) { dts_conv_failed(vs == VID_ERROR ? video_error() : "no picture after 25 s"); return; }
+  /* a film that played and then lost its stream (Wi-Fi hiccup, a CDN reset, an expired link): the same stream again from
+     the same moment and track, a few times with a short pause, before the error is shown; also 1 startup retry on transient network error before dropping the relay */
+  if (P.netRetryAt) { if (now_() >= P.netRetryAt) { P.netRetryAt = 0; net_reload(); vs = video_state(); } else if (vs == VID_ERROR) vs = VID_LOADING; }
+  else if (vs == VID_ERROR && !P.failed && P.started && P.wasLive && !live_title() && !P.isTrailer && !P.isP2p && is_net_err(video_error())) {
+    if (now_() - P.netRetryWin > 300) { P.netRetryWin = now_(); P.netRetries = 0; }
+    if (P.netRetries < 5) { static const double NB[5] = { 1, 2, 4, 6, 8 }; double wait = NB[P.netRetries]; P.netRetries++; P.netRetryAt = now_() + wait;
+      fprintf(stderr, "[player] stream dropped (%s): again in %.0f s at %.0f s (%d of 5)\n", video_error(), wait, P.lastPos, P.netRetries);
+      net_save_pos(); vs = VID_LOADING; } }
+  else if (vs == VID_ERROR && !P.failed && P.started && !P.wasLive && !P.initNetRetried && !live_title() && !P.isTrailer && !P.isP2p && is_net_err(video_error())) {
+    P.initNetRetried = 1; P.netRetryAt = now_() + 1.5;
+    fprintf(stderr, "[player] initial stream network error (%s): retrying once in 1.5 s\n", video_error());
+    net_save_pos(); vs = VID_LOADING; }
+  if (vs == VID_ERROR && !P.failed && P.started && !P.dts.conv && !P.dts.dvStripTried) {
+    const char *tv = video_error();
+    if (tv && (tv_code(tv, 201, 201) || tv_code(tv, 203, 204) || tv_code(tv, 202, 202) || strstr(tv, "Codec") || strstr(tv, "Demultiplex")))
+      if (dv_strip_convert(tv)) vs = VID_LOADING;
+  }
+  if (P.dts.conv == 2 && !P.failed && !P.netRetryAt && (vs == VID_ERROR || (!video_live() && now_() - P.dts.convT0 > 25))) { dts_conv_failed(vs == VID_ERROR ? video_error() : "no picture after 25 s"); return; }
   if (P.dts.deferUntil) dts_defer_tick();
   if (vs == VID_ERROR && !P.failed && P.started && P.isP2p && !P.p2pRetried && p2p_moved_recently()) { /* the torrent's storage moved (a USB drive pulled out): the same stream once more, same moment */
     P.p2pRetried = 1; P.startAt = P.lastPos > 0 ? P.lastPos : 0; P.didResume = 0; P.live = 0; fprintf(stderr, "[player] stream error after the torrent storage moved: again at %.0f s\n", P.startAt); video_load(P.url); tv_text_again(); vs = video_state(); }
   if (vs == VID_ERROR && !P.failed && P.started && live_reload("stream error")) vs = video_state();
-  if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_tap_off(P.relay); fprintf(stderr, "[player] error through the relay: the file straight\n"); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay) */
+  if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_tap_off(P.relay); fprintf(stderr, "[player] error through the relay: the file straight at %.0f s\n", P.lastPos); if (!live_title()) net_save_pos(); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay, from the same moment) */
   if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL\n"); video_load(P.alt); tv_text_again(); } else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
   /* a channel that loaded and shows no picture 12 s on (it answers, then nothing: a dead origin behind a CDN, a key
      refused, a playlist that never moves): its next stream, as an error would; the preview gives up the same way */
@@ -2820,9 +2993,14 @@ void player_tick(float dt) {
   if (!P.live && P.started && video_live()) { /* (P.started: this title's own stream asked for, as start_video says; before it, a picture still running is another's: Home's trailer while the best stream is chosen) */
     if (!P.liveT0) { P.liveT0 = now_(); P.steadyAt = 0; apply_aspect(); try_resume(); auto_audio(); load_emb_tracks(); }
     int steady = (video_state() == VID_PLAYING || paused()) && !video_settling(); if (!steady) P.steadyAt = 0; else if (!P.steadyAt) P.steadyAt = now_();
-    if ((P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) { /* (a channel switched to: up at its first frames) */ P.live = 1; pg_ask(); if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); } /* (a channel: it really plays; its stream kept as the one that does) */ if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); best_fmt_played(best_fmt_of(raw)); } /* (a format that plays here: its refusals forgotten) */ fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0); ctx_playing(); /* (what plays, for a crash report: never its title) */ if (resumeMsg[0]) { toast(resumeMsg, 2500, NULL); resumeMsg[0] = 0; }
+    if ((P.steadyAt && now_() - P.steadyAt > (P.quiet ? 0.06 : 0.35)) || now_() - P.liveT0 > 15) { /* (a channel switched to: up at its first frames) */ P.live = 1; P.wasLive = 1; pg_ask(); if (live_title()) { live_reach_set(P.id, 1); live_found_keep(P.id, &P.st); } /* (a channel: it really plays; its stream kept as the one that does) */ if (!live_title() && !P.isTrailer) { char raw[1100]; snprintf(raw, sizeof raw, "%s %s", P.sname, P.st.filename); int fm = best_fmt_of(raw); if (P.dts.dvStrip) fm &= ~FMT_DV; best_fmt_played(fm); } /* (a format that plays here: its refusals forgotten) */ fprintf(stderr, "[player] picture running after %.1f s\n", now_() - P.liveT0); ctx_playing(); /* (what plays, for a crash report: never its title) */ if (resumeMsg[0]) { toast(resumeMsg, 2500, NULL); resumeMsg[0] = 0; }
       { static int tr; const char *e = getenv("SB_PLAY_TRAY"); if (e && !tr) { tr = 1; open_tray(!strcmp(e, "src") ? 2 : !strcmp(e, "eps") ? 1 : !strcmp(e, "aud") ? 3 : 4); } } } } /* (development: SB_PLAY_TRAY=src|eps|aud|subs opens that tray once the picture runs, for pictures of it) */
   if (!video_live()) P.liveT0 = 0;
+  if (P.restoreAud >= 0 && (P.dts.conv || P.failed)) P.restoreAud = -1;
+  else if (P.restoreAud >= 0 && P.liveT0 && video_live()) { /* the stream again after a drop: the track that played before, once the TV lists them */
+    VidTrack ts[AUD_MAX]; int n = aud_list(ts, AUD_MAX);
+    if (n) { int ok = 0; for (int i = 0; i < n; i++) if (ts[i].idx == P.restoreAud) ok = 1; if (ok && P.restoreAud != video_audio_current()) { set_audio(P.restoreAud); fprintf(stderr, "[audio] track %d again after the stream came back\n", P.restoreAud); } P.restoreAud = -1; }
+    else if (now_() - P.liveT0 > 10) P.restoreAud = -1; }
   if (P.live && !P.skipsAsked && dur() > 0) load_skips(); /* once the length is known: segments are checked against it */
   if (P.live) {
     if (video_width() != P.lastVw || video_height() != P.lastVh) apply_aspect(); /* the picture's size became known or changed */
@@ -3876,9 +4054,9 @@ int player_nerd_lines(char (*out)[120], int max) {
   snprintf(out[n++], 120, "player  %s  %d:%02d / %d:%02d", st, (int)t / 60, (int)t % 60, (int)d / 60, (int)d % 60);
   if (n < max) { char hdr[32] = "", fp[24] = ""; video_hdr(hdr, sizeof hdr); double fps = video_fps(); if (fps > 0) snprintf(fp, sizeof fp, " @ %.3g fps", fps);
     snprintf(out[n++], 120, "video  %dx%d%s%s%s", video_width(), video_height(), fp, hdr[0] && strcmp(hdr, "none") ? " · " : "", hdr[0] && strcmp(hdr, "none") ? hdr : ""); }
-  if (n < max) { VidTrack a[16]; int na = aud_list(a, 16); const VidTrack *c = P.curAud >= 0 && P.curAud < na ? &a[P.curAud] : NULL; char ch[16] = "";
+  if (n < max) { VidTrack a[AUD_MAX]; int na = aud_list(a, AUD_MAX); const VidTrack *c = P.curAud >= 0 && P.curAud < na ? &a[P.curAud] : NULL; char ch[16] = "";
     if (c && c->channels > 0) snprintf(ch, sizeof ch, " · %d ch", c->channels);
-    MkvAudio ma[16]; int m = P.dts.conv && mkv ? mkv_audio_tracks(mkv, ma, 16) : 0; const MkvAudio *o = NULL; for (int i = 0; i < m; i++) if (ma[i].n == P.dts.convOrd) o = &ma[i]; if (!o && P.dts.convOrd >= 0 && P.dts.convOrd < m) o = &ma[P.dts.convOrd];
+    MkvAudio ma[AUD_MAX]; int m = P.dts.conv && mkv ? mkv_audio_tracks(mkv, ma, AUD_MAX) : 0; const MkvAudio *o = NULL; for (int i = 0; i < m; i++) if (ma[i].n == P.dts.convOrd) o = &ma[i]; if (!o && P.dts.convOrd >= 0 && P.dts.convOrd < m) o = &ma[P.dts.convOrd];
     if (P.dts.conv && o) { /* converted here: the file's own sound, then what the TV gets ("DTS 7.1 → AC3 5.1") */
       const char *k = o->codec, *nm = !strncmp(k, "A_DTS", 5) ? "DTS" : !strncmp(k, "A_TRUEHD", 8) ? "TrueHD" : !strncmp(k, "A_EAC3", 6) ? "E-AC3" : !strncmp(k, "A_AC3", 5) ? "AC3" : !strncmp(k, "A_AAC", 5) ? "AAC" : !strncmp(k, "A_OPUS", 6) ? "Opus" : !strncmp(k, "A_FLAC", 6) ? "FLAC" : k + (strncmp(k, "A_", 2) ? 0 : 2);
       char oc[8] = ""; if (o->channels >= 3) snprintf(oc, sizeof oc, " %d.1", o->channels - 1); else if (o->channels > 0) snprintf(oc, sizeof oc, " %d.0", o->channels);
