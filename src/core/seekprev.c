@@ -105,8 +105,10 @@ void sp_mem_level(int lvl) { spMemLvl = lvl; }
    plays (a one-core Samsung spent 6 s of its core on 28 pictures while the converter needed it, and the film never came) */
 void sp_hold(int on) { if (spHold != on) { spHold = on; fprintf(stderr, "[seekprev] %s\n", on ? "a conversion opening: the pictures wait" : "the conversion plays: the pictures go on"); } }
 static int sp_low_ram(void) {
-#ifdef SB_ANDROIDTV
+#if defined(SB_ANDROIDTV)
   int mb = plat_mem_total_mb(); return mb > 0 && mb < 2500;
+#elif defined(SB_WEBOS)
+  int mb = plat_mem_total_mb(); return mb > 0 && mb < 1800;
 #else
   return 0;
 #endif
@@ -460,7 +462,7 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
   c->W = mb >= 1500 ? 480 : 384; /* (a TV: a picture of about a third of the screen: 256 px came out blurred, magnified 2.7x) */
 #endif
   c->H = (c->W * 9 / 16) & ~1;
-  { const char *dv = getenv("SB_PREV_MEM"); long m = dv ? atol(dv) : mb <= 0 ? 32 : mb < 800 ? 16 : mb < 1100 ? 24 : mb < 1600 ? 32 : mb < 3100 ? 48 : 96; c->jpgMax = m << 20; } /* (the film's pictures in memory: 16 MB on a TV under 800 MB of RAM (about 900 of them), more with more; SB_PREV_MEM: development) */
+  { const char *dv = getenv("SB_PREV_MEM"); long m = dv ? atol(dv) : sp_low_ram() ? 12 : mb <= 0 ? 32 : mb < 800 ? 16 : mb < 1100 ? 24 : mb < 1600 ? 32 : mb < 3100 ? 48 : 96; c->jpgMax = m << 20; } /* (the film's pictures in memory: capped to 12 MB on low-RAM TVs; SB_PREV_MEM: development) */
 #ifdef SB_PHONE
   c->slot = mb <= 0 || mb >= 4000 ? 10 : mb >= 2000 ? 15 : 30;
 #else
@@ -478,10 +480,10 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
   if (partial && !prep && sp_torrents() && !strncmp(mkv_url(m), "http://127.0.0.1", 16)) { /* a torrent through the engine: its keyframes read as previews (lowest priority, never the playhead) */
     char u[600]; snprintf(u, sizeof u, "%s%spreview", mkv_url(m), strchr(mkv_url(m), '?') ? "&" : "?"); mkv_set_key_url(m, u); c->tor = 1; c->multi = 0; c->capBytes = 500L << 20; }
   c->prep = prep; if (!partial || c->tor) cache_load(c); /* (opened before: its pictures at once) */
-  pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL); int nf = c->tor ? 3 : prep == 1 || partial || (sp_metered && sp_metered()) ? 1 : 4; /* (a torrent: three preview reads at once, each one piece at the lowest priority) */ c->lanes = nf < 3 ? nf : 3; if (c->tight) c->lanes = 1; else if (c->heavy && c->lanes > 2) c->lanes = 2; c->multi = c->tor ? 0 : -1; /* (the wait is the server's answer, not the phone: six at once for the first pass) */ c->refs = 1 + nf + 1;
+  pthread_mutex_init(&c->mu, NULL); pthread_cond_init(&c->cv, NULL); int nf = c->tor ? 3 : (prep == 1 || partial || sp_low_ram() || (sp_metered && sp_metered())) ? 1 : 4; /* (a low-RAM TV: 1 reader so Debrid connection limits and RAM are respected) */ c->lanes = nf < 3 ? nf : 3; if (c->tight || sp_low_ram()) c->lanes = 1; else if (c->heavy && c->lanes > 2) c->lanes = 2; c->multi = c->tor ? 0 : -1; /* (the wait is the server's answer, not the phone: six at once for the first pass) */ c->refs = 1 + nf + 1;
   for (int i = 0; i < nf; i++) { pthread_t a; if (pthread_create(&a, NULL, fetch_run, c)) c->refs--; else pthread_detach(a); } { pthread_t b; if (pthread_create(&b, NULL, decode_run, c)) c->refs--; else pthread_detach(b); }
 #ifndef SB_PHONE
-  if (!partial) { c->refs++; pthread_t b2; if (pthread_create(&b2, NULL, decode_run, c)) c->refs--; else pthread_detach(b2); } /* (a TV: a second decoder for the held, paused or idle times) */
+  if (!partial && !sp_low_ram()) { c->refs++; pthread_t b2; if (pthread_create(&b2, NULL, decode_run, c)) c->refs--; else pthread_detach(b2); } /* (a TV with RAM to spare: a second decoder for the held, paused or idle times) */
 #endif
   fprintf(stderr, "[seekprev] %s, %d keyframes, slots of %.0f s, pictures %d px wide%s\n", codec, nk, c->slot, c->W, partial ? ", only near the playhead (a source still coming)" : "");
   if (!partial && !prep && !c->got) reuse_start(c); /* (none kept for this release: another release's, if it is the same cut) */
@@ -524,7 +526,7 @@ void sp_player_tick(MkvSession *m, const char *key, int partial, int live, doubl
 #ifdef SB_PHONE
     9
 #else
-    3 /* (a TV: three, less TLS work while the film loads) */
+    sp_low_ram() ? 1 : 3 /* (a TV: one on low-RAM sets, three otherwise) */
 #endif
     ); int torOn = partial && sp_torrents() && m && !strncmp(mkv_url(m), "http://127.0.0.1", 16); /* (the index still coming: the readers' connections opened meanwhile) */
   int want = m && !live && (!partial || torOn) && dur > 60 && prev_enabled() && lib_ready(); /* (a direct file only for now: a torrent or a download still coming has none) */

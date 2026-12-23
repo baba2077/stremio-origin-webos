@@ -199,7 +199,8 @@ static void mem_guard(void) {
   {
       static Uint32 gAt; static int gLvl; if (SDL_GetTicks() - gAt >= 2000) { gAt = SDL_GetTicks(); int rss, swp; plat_mem_self(&rss, &swp); int fr = plat_mem_free_mb(), tot = plat_mem_total_mb();
         int lvl = 0; if (tot > 0 && rss > 0) { if (rss > tot * 30 / 100) lvl = 1; if (rss > tot * 40 / 100) lvl = 2; }
-        if (fr >= 0 && fr < 60 && lvl < 1) lvl = 1; if (fr >= 0 && fr < 35) lvl = 2; /* (a 641 MB TV runs with 70-120 MB free on its own: only real shortage counts) */
+        int fr1 = tot > 800 ? 100 : 60, fr2 = tot > 800 ? 60 : 35;
+        if (fr >= 0 && fr < fr1 && lvl < 1) lvl = 1; if (fr >= 0 && fr < fr2) lvl = 2; /* (a 641 MB TV runs with 70-120 MB free; larger sets with heavy video pipelines need more headroom) */
         int film = player_open() && !player_page_under();
         if (lvl >= 2) { img_release_unused(4); gfx_pool_clear(); }
         else if (lvl == 1) { img_release_unused(img_budget_mb() / 2); gfx_pool_clear(); }
