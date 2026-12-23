@@ -238,7 +238,7 @@ static int rate(const Stream *s, const TvCaps *c, double mbps, double dur, BestR
   { int ten = has_word(l, "10bit") || strstr(l, "10 bit") || has_word(l, "hi10") || has_word(l, "hi10p"), hevc = has_word(l, "x265") || has_word(l, "hevc") || has_word(l, "h265") || strstr(l, "h 265");
     int avc = has_word(l, "x264") || has_word(l, "h264") || strstr(l, "h 264") || has_word(l, "avc");
     if ((has_word(l, "hi10") || has_word(l, "hi10p") || (ten && avc)) && !hevc) return 0; /* 10-bit H.264 (Hi10P, common in anime): no TV's decoder takes it, the player only fails */
-    if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) return 0; } /* (HEVC 10-bit this TV refused twice) */
+    if (hevc && ten && !(c->hdr || c->maxRes >= 2160) && best_fmt_avoided(FMT_HEVC10)) return 0; } /* (HEVC 10-bit this TV refused twice; 4K/HDR TVs decode Main10 in hardware) */
   sc += lang_score(t, l); /* the user's languages (settings) */
   double mb = size_mb(t), need = mb ? mb * 8 / (dur * 60) : by_res(rr, 22, 12, 8, 4, 2);
   if (mb) sc += fmin(18, need / by_res(rr, 20, 10, 6, 3, 1.5) * 8); /* more bitrate for the same picture: better */
@@ -300,7 +300,7 @@ void best_facts(const Stream *s, const TvCaps *c, double mbps, double durMin, Be
   else if (hi10) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("The video format isn\xe2\x80\x99t supported by this TV")); }
   else if (r > maxr) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T1("Above your TV\xe2\x80\x99s {r}", "r", rb)); }
   else if (has_word(l, "av1") && !c->av1) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play AV1 video")); }
-  else if (hevc && ten && best_fmt_avoided(FMT_HEVC10)) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play HEVC 10-bit video")); }
+  else if (hevc && ten && !(c->hdr || c->maxRes >= 2160) && best_fmt_avoided(FMT_HEVC10)) { f->out = 1; snprintf(f->warn, sizeof f->warn, "%s", T("This TV can\xe2\x80\x99t play HEVC 10-bit video")); }
   else if (unc) snprintf(f->warn, sizeof f->warn, "%s", T("Not cached yet: slow to start"));
   else if (p2p && sd >= 0 && sd < 8) snprintf(f->warn, sizeof f->warn, "%s", T("Few seeds: slow to start")); /* (how many is in its meta; a number here would need each language's plural forms) */
   else if (mute) snprintf(f->warn, sizeof f->warn, "%s", dts ? T("DTS sound: this TV can\xe2\x80\x99t play it") : T("This TV can\xe2\x80\x99t play this video\xe2\x80\x99s sound (DTS or TrueHD)"));
@@ -367,7 +367,7 @@ const TvCaps *best_caps(void) {
     if (cJSON_IsObject(n) && cJSON_GetObjectItemCaseSensitive(n, "maxRes")) { caps.maxRes = (int)js_num(n, "maxRes", 1080); caps.hdr = js_bool(n, "hdr", 0); caps.dv = js_bool(n, "dv", 0); caps.av1 = js_bool(n, "av1", 0); caps.truehd = js_bool(n, "truehd", 0); capsKnown = 1;
       caps.dts = best_learned("dts") == 1 || (best_learned("dts") < 0 && js_bool(n, "dtsCfg", 0));
       /* what playback taught: a format this TV refused twice counts as one it can't play */
-      if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR)) caps.hdr = 0; if (best_fmt_avoided(FMT_4K) && caps.maxRes > 1080) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
+      if (best_fmt_avoided(FMT_AV1)) caps.av1 = 0; if (best_fmt_avoided(FMT_DV)) caps.dv = 0; if (best_fmt_avoided(FMT_HDR) && caps.maxRes < 2160) caps.hdr = 0; if (best_fmt_avoided(FMT_4K) && caps.maxRes > 1080 && caps.maxRes < 2160) caps.maxRes = 1080; } } /* the old "dts" (a guess from the webOS release) no longer counts */ /* the old "dts" (a guess from the webOS release) no longer counts */
   if (capsKnown > 0 && caps.dts && best_tv_lacks_dts()) caps.dts = 0; /* (#43: the year known after the caps were read) */
   return capsKnown > 0 ? &caps : NULL;
 }
@@ -377,14 +377,31 @@ static const char *learned_key(const char *what) { return !strcmp(what, "dts") ?
 int best_dts_mode(void) { const char *m = store_get("dtsMode", "auto"); return !strcmp(m, "convert") ? 1 : !strcmp(m, "off") ? 2 : 0; }
 /* once, from this version: what the local stream taught before is forgotten (a failed restart there could end the next
    attempt too), so each TV tries the converted stream again; what the TV taught about DTS stays */
+static int webos_major(void);
 static void learned_reset_once(void) {
   static int done; if (done) return; done = 1;
-  if (!strcmp(store_get("learnedReset", ""), "3")) return; /* (3: 1.1.2 forgets again, as a slow torrent could have taught "no" before) */
+  if (!strcmp(store_get("learnedReset", ""), "5")) return; /* (5: 1.2.3 clears poisoned refHevc10/refHdr/ref4k alongside stale local HLS / webOS 25 DTS lessons) */
   const cJSON *o = store_node("tvCaps2");
-  if (cJSON_IsObject(o) && (cJSON_GetObjectItemCaseSensitive(o, "hlsHevcOk") || cJSON_GetObjectItemCaseSensitive(o, "dv81Hls"))) {
-    cJSON *n = cJSON_Duplicate(o, 1);
-    if (n) { cJSON_DeleteItemFromObjectCaseSensitive(n, "hlsHevcOk"); cJSON_DeleteItemFromObjectCaseSensitive(n, "dv81Hls"); store_set_node("tvCaps2", n); fprintf(stderr, "[best] the local stream's lessons forgotten once: tried again\n"); } }
-  store_set("learnedReset", "3");
+  if (cJSON_IsObject(o)) {
+    int clearDts = webos_major() >= 10 && !js_bool(o, "dtsCfg", 0) && cJSON_GetObjectItemCaseSensitive(o, "dtsLearned");
+    int clearRef4k = js_num(o, "maxRes", 0) >= 2160 && cJSON_GetObjectItemCaseSensitive(o, "ref4k");
+    int clearRef = cJSON_GetObjectItemCaseSensitive(o, "refHevc10") || cJSON_GetObjectItemCaseSensitive(o, "refHdr") || clearRef4k;
+    if (cJSON_GetObjectItemCaseSensitive(o, "hlsHevcOk") || cJSON_GetObjectItemCaseSensitive(o, "dv81Hls") || clearDts || clearRef) {
+      cJSON *n = cJSON_Duplicate(o, 1);
+      if (n) {
+        cJSON_DeleteItemFromObjectCaseSensitive(n, "hlsHevcOk");
+        cJSON_DeleteItemFromObjectCaseSensitive(n, "dv81Hls");
+        if (clearDts) cJSON_DeleteItemFromObjectCaseSensitive(n, "dtsLearned");
+        cJSON_DeleteItemFromObjectCaseSensitive(n, "refHevc10");
+        cJSON_DeleteItemFromObjectCaseSensitive(n, "refHdr");
+        if (clearRef4k) cJSON_DeleteItemFromObjectCaseSensitive(n, "ref4k");
+        store_set_node("tvCaps2", n);
+        fprintf(stderr, "[best] the local stream's lessons forgotten once%s%s: tried again\n",
+                clearDts ? " (and DTS on webOS 25+)" : "", clearRef ? " (and HEVC10/HDR refusals)" : "");
+      }
+    }
+  }
+  store_set("learnedReset", "5");
 }
 int best_learned(const char *what) {
   learned_reset_once();
@@ -422,11 +439,16 @@ void best_ctx(void) { extern void crashrep_ctx(const char *topic, const char *fm
 /* a luna answer read the web's way: anything set and not false counts */
 static int truthy(const cJSON *v) { return cJSON_IsTrue(v) || (cJSON_IsNumber(v) && v->valuedouble != 0) || (cJSON_IsString(v) && v->valuestring && *v->valuestring) || cJSON_IsObject(v) || cJSON_IsArray(v); }
 __attribute__((weak)) int plat_tv_year(void) { return 0; } /* (a platform that can't say: 0, unknown) */
-static int webos_major(void);
-/* #43: LG dropped DTS again in 2025, and those sets play a DTS film's picture with no error (Auto learned "this TV plays
-   DTS" from 3 s of silent play, and never converted again). Only where it is sure: webOS 25 or later (release 10+), the
-   model's own year 2025 or later (an older set given webOS 25 keeps what it does today), and no config key saying DTS */
-int best_tv_lacks_dts(void) { if (webos_major() < 10 || plat_tv_year() < 2025) return 0; const cJSON *n = store_node("tvCaps2"); return !js_bool(n, "dtsCfg", 0); }
+/* #43: LG dropped DTS again in 2025, and some 2024 models (e.g. QNED80T) upgraded to webOS 25 also lack DTS
+   and omit or silently skip DTS tracks. Trust an explicit dtsCfg boolean from tv.model.* first; otherwise on
+   webOS 25+ assume no DTS unless the model is pre-2025 AND playback actually proved DTS works. */
+int best_tv_lacks_dts(void) {
+  const cJSON *n = store_node("tvCaps2");
+  const cJSON *dc = cJSON_GetObjectItemCaseSensitive(n, "dtsCfg");
+  if (cJSON_IsBool(dc)) return cJSON_IsFalse(dc);
+  if (webos_major() >= 10) return plat_tv_year() >= 2025 || best_learned("dts") != 1;
+  return 0;
+}
 static int webos_major(void) { const char *d = plat_device_name(), *p = d ? strstr(d, "webOS ") : NULL; return p ? atoi(p + 6) : 0; }
 static void *caps_worker(void *arg) {
   (void)arg; TvCaps c = FALLBACK;
@@ -438,6 +460,7 @@ static void *caps_worker(void *arg) {
     fprintf(stderr, "[best] no answer on the panel from the TV: %d lines from SDL; asked again next start\n", lines); }
   r = plat_luna_call("luna://com.webos.service.config/getConfigs", "{\"configNames\":[\"tv.model.supportHDR\",\"tv.model.supportDolbyVisionHDR\"]}", 3000);
   j = r ? cJSON_Parse(r) : NULL; free(r); const cJSON *k = cJSON_GetObjectItemCaseSensitive(j, "configs");
+  int hdrAnswered = cJSON_IsObject(k);
   c.hdr = truthy(cJSON_GetObjectItemCaseSensitive(k, "tv.model.supportHDR")); c.dv = truthy(cJSON_GetObjectItemCaseSensitive(k, "tv.model.supportDolbyVisionHDR")); cJSON_Delete(j);
   /* The codecs: the TV's media engine has no query for them (the web asked its browser's canPlayType):
      - DTS: LG decoded it up to the 2019 sets, dropped it in 2020-2022, brought it back on some 2023/24 models only
@@ -463,9 +486,17 @@ static void *caps_worker(void *arg) {
       char *b = snd ? a : pic ? pi : NULL; size_t *bl = snd ? &al : &pl; if (!b) continue;
       int w = snprintf(b + *bl, 300 - *bl, "%s%s=%s", *bl ? " " : "", nm, v); if (w > 0 && *bl + (size_t)w < 300) *bl += (size_t)w; else b[*bl] = 0; }
     pthread_mutex_lock(&cfgMu); snprintf(cfgSound, sizeof cfgSound, "%s", cJSON_IsObject(k) ? (al ? a : "none listed") : "?"); snprintf(cfgPic, sizeof cfgPic, "%s", cJSON_IsObject(k) ? (pl ? pi : "none listed") : "?"); pthread_mutex_unlock(&cfgMu); }
-  if (cJSON_IsObject(k)) { const cJSON *e; cJSON_ArrayForEach(e, k) { if (!e->string || !cJSON_IsBool(e)) continue; /* tv.model.supportDTS and the like, on firmware that has one */
+  if (cJSON_IsObject(k)) { const cJSON *e; cJSON_ArrayForEach(e, k) { if (!e->string) continue; /* tv.model.supportDTS and the like, on firmware that has one */
       char lk[96]; size_t q = 0; for (; e->string[q] && q + 1 < sizeof lk; q++) lk[q] = (char)(e->string[q] >= 'A' && e->string[q] <= 'Z' ? e->string[q] + 32 : e->string[q]); lk[q] = 0;
-      if (strstr(lk, "dts") && !strstr(lk, "pass") && !strstr(lk, "spdif")) { dtsCfg = cJSON_IsTrue(e); fprintf(stderr, "[best] the TV's config: %s %s\n", e->string, dtsCfg ? "true" : "false"); } } }
+      if (!c.hdr && (strstr(lk, "hdr") || strstr(lk, "hlg")) && !strstr(lk, "dolbyvision") && !strstr(lk, "dovi") && truthy(e)) c.hdr = 1;
+      if (!cJSON_IsBool(e)) continue;
+      if (strstr(lk, "dts") && !strstr(lk, "pass") && !strstr(lk, "spdif")) {
+        int val = cJSON_IsTrue(e);
+        if (dtsCfg < 0) dtsCfg = 0;
+        if (val) dtsCfg = 1;
+        fprintf(stderr, "[best] the TV's config: %s %s\n", e->string, val ? "true" : "false");
+      } } }
+  if (!hdrAnswered && !cJSON_IsObject(k) && c.maxRes >= 2160 && v >= 4) c.hdr = 1; /* both getConfigs failed on a 4K webOS 4+ TV */
   cJSON_Delete(j);
   c.dts = dtsCfg == 1; /* what playback learned is applied on the main thread (caps_landed) */
   const char *ov = getenv("SB_TVCAPS"); /* testing: SB_TVCAPS="maxRes=2160,hdr=1,dv=1,av1=0,dts=1,truehd=0" */
@@ -634,12 +665,12 @@ int best_fmt_of(const char *label) {
   if (has_word(l, "av1")) f |= FMT_AV1;
   if (hevc && ten) f |= FMT_HEVC10;
   if (has_word(l, "dv") || has_word(l, "dovi") || has_word(l, "dolby vision")) f |= FMT_DV;
-  if (has_word(l, "hdr") || has_word(l, "hdr10") || strstr(l, "hdr10+") || has_word(l, "hlg")) f |= FMT_HDR;
+  if (has_word(l, "hdr") || has_word(l, "hdr10") || strstr(l, "hdr10+") || strstr(l, "hdr10 +") || strstr(l, "hdr10plus") || strstr(l, "hdr10 plus") || find_w(l, "hdr10p", 0, 1) || has_word(l, "hlg")) f |= FMT_HDR;
   { const char *r = best_res_of(label ? label : ""); if (r && !strcmp(r, "4K")) f |= FMT_4K; }
   return f; }
-/* the likeliest cause, the rarest support first: AV1, Dolby Vision with no HDR to fall back on, HEVC 10-bit, HDR, 4K */
+/* the likeliest cause, the rarest support first: AV1, Dolby Vision (even hybrid DV+HDR10+), HEVC 10-bit, HDR, 4K */
 int best_fmt_blame(const char *label) { int f = best_fmt_of(label);
-  if (f & FMT_AV1) return FMT_AV1; if ((f & FMT_DV) && !(f & FMT_HDR)) return FMT_DV; if (f & FMT_HEVC10) return FMT_HEVC10; if (f & FMT_HDR) return FMT_HDR; if (f & FMT_4K) return FMT_4K; return 0; }
+  if (f & FMT_AV1) return FMT_AV1; if (f & FMT_DV) return FMT_DV; if (f & FMT_HEVC10) return FMT_HEVC10; if (f & FMT_HDR) return FMT_HDR; if (f & FMT_4K) return FMT_4K; return 0; }
 #ifndef SB_BEST_PURE
 static int fmt_count(int b) { return (int)js_num(store_node("tvCaps2"), FMT_KEY[b], 0); }
 static void fmt_set(int b, int v) { const cJSON *o = store_node("tvCaps2"); cJSON *n = cJSON_IsObject(o) ? cJSON_Duplicate(o, 1) : cJSON_CreateObject(); if (!n) return;
@@ -647,7 +678,9 @@ static void fmt_set(int b, int v) { const cJSON *o = store_node("tvCaps2"); cJSO
 int best_fmt_avoided(int fmt) { int b = fmt_bit(fmt); return b >= 0 && fmt_count(b) >= 2; }
 void best_fmt_refused(int fmt) { int b = fmt_bit(fmt); if (b < 0) return; int v = fmt_count(b) + 1; fmt_set(b, v);
   fprintf(stderr, "[best] the TV refused %s (%d time%s)%s\n", best_fmt_word(fmt), v, v == 1 ? "" : "s", v == 2 ? ": avoided from now on" : ""); }
-void best_fmt_played(int fmts) { for (int b = 0; b < 5; b++) if ((fmts & (1 << b)) && fmt_count(b) > 0) { fmt_set(b, 0); fprintf(stderr, "[best] %s played: its refusals forgotten\n", best_fmt_word(1 << b)); } }
+void best_fmt_played(int fmts) {
+  if (fmts & (FMT_HDR | FMT_4K)) fmts |= FMT_HEVC10;
+  for (int b = 0; b < 5; b++) if ((fmts & (1 << b)) && fmt_count(b) > 0) { fmt_set(b, 0); fprintf(stderr, "[best] %s played: its refusals forgotten\n", best_fmt_word(1 << b)); } }
 #else
 int best_fmt_avoided(int fmt) { (void)fmt; return 0; } /* (the scoring test: nothing learned) */
 void best_fmt_refused(int fmt) { (void)fmt; }
