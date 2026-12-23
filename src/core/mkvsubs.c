@@ -111,9 +111,10 @@ typedef struct {
 } Track;
 typedef struct { double t, d; long long cl; long rel; int num; long len; } Point; /* (len: an MP4 keyframe's exact size; cl its place) */
 typedef struct { long long cl; double t; } ClusterT;
+#define MKV_MAX_TRACKS 128
 typedef struct {
   long long segStart, segEnd, size, cuesPos, tracksPos, chapPos, firstCluster, attachPos, seek2Pos; double tscale, duration; /* seek2Pos: a second SeekHead (near the end) */
-  Track tr[64]; int ntr; int haveTracks;
+  Track tr[MKV_MAX_TRACKS]; int ntr; int haveTracks;
   MkvChapter ch[64]; int nch; int haveChapters;
   Point *pts; int npts; ClusterT *cls; int ncls;
   Point *vk; int nvk; /* the video track's keyframes from the Cues (time, its Cluster, the block in it), in time order */
@@ -128,7 +129,7 @@ struct MkvSession {
   int state; char err[32];
   double pos, posAt, buffered; double jumpAt; int moving;
   int sel, wantN, listed;
-  Info info; TState ts[64]; int nts;
+  Info info; TState ts[MKV_MAX_TRACKS]; int nts;
   Point *all; unsigned char *status, *tries; int nall; /* tries: reads of that point that came back without its line */
   NetRange *net;
   double backoffUntil, backoffMs; int fails;
@@ -216,11 +217,15 @@ static int each_track(void *c_, unsigned id, long d, long long sz, long at) { Ct
   }
   return 0; }
 static int each_tracks(void *c_, unsigned id, long d, long long sz, long at) { Ctx *c = c_; (void)at;
-  if (id != ID_TRACKENTRY || sz < 0 || c->info->ntr >= 64) return 0;
+  if (id != ID_TRACKENTRY || sz < 0 || c->info->ntr >= MKV_MAX_TRACKS) return 0;
   Track *t = &c->info->tr[c->info->ntr]; memset(t, 0, sizeof *t); strcpy(t->lang, "eng"); t->def = 1;
   Ctx k = *c; k.t = t; each(c->b, c->n, d, d + (long)sz, each_track, &k);
-  if (t->bcp[0] && (!t->lang[0] || !strcmp(t->lang, "und"))) { char *dash = strchr(t->bcp, '-'); if (dash) *dash = 0; snprintf(t->lang, sizeof t->lang, "%s", t->bcp); }
-  if (!strcmp(t->lang, "und")) t->lang[0] = 0;
+  if (t->bcp[0] && strcasecmp(t->bcp, "und")) {
+    char b[24]; snprintf(b, sizeof b, "%s", t->bcp);
+    char *dash = strchr(b, '-'); if (dash) *dash = 0;
+    snprintf(t->lang, sizeof t->lang, "%s", b);
+  }
+  if (!strcasecmp(t->lang, "und")) t->lang[0] = 0;
   c->info->ntr++; return 0; }
 static void parse_tracks(Info *info, cu8 *b, long n, long d, long long sz) { Ctx c = { b, n, info, NULL, NULL, 0, 0 }; info->ntr = 0; each(b, n, d, d + (long)sz, each_tracks, &c); info->haveTracks = 1; }
 
@@ -980,8 +985,11 @@ static void tap_block(Tap *tp, cu8 *b, long n, unsigned id, int il, int sl) {
   if (num <= 0 || tp->clRaw < 0 || !read_block(b, n, 0, num, &blk) || blk.len < 0 || !blk.payload) return;
   double scale = s->info.tscale / 1e9, st = (tp->clRaw + blk.ts) * scale;
   lock(s); TState *t = s->listed ? ts_of(s, num) : NULL;
-  if (t && s->state != MKV_HARVESTING) { if (s->state == MKV_STARTING && s->earlyBytes + blk.plen <= 8 << 20) { void *ne = realloc(s->early, (size_t)(s->nearly + 1) * sizeof *s->early); unsigned char *c = malloc((size_t)blk.plen + 1);
-      if (ne && c) { s->early = ne; memcpy(c, blk.payload, (size_t)blk.plen); s->early[s->nearly].num = num; s->early[s->nearly].st = st; s->early[s->nearly].dur = blk.dur; s->early[s->nearly].p = c; s->early[s->nearly].n = blk.plen; s->nearly++; s->earlyBytes += blk.plen; } else { if (ne) s->early = ne; free(c); } } } /* (kept until the index says how each track is read; 8 MB at most) */
+  if (t && s->state != MKV_HARVESTING) {
+    int lowRam = plat_mem_total_mb() > 0 && plat_mem_total_mb() < 1800;
+    long earlyCap = lowRam ? (2 << 20) : (8 << 20);
+    if (s->state == MKV_STARTING && s->earlyBytes + blk.plen <= earlyCap) { void *ne = realloc(s->early, (size_t)(s->nearly + 1) * sizeof *s->early); unsigned char *c = malloc((size_t)blk.plen + 1);
+      if (ne && c) { s->early = ne; memcpy(c, blk.payload, (size_t)blk.plen); s->early[s->nearly].num = num; s->early[s->nearly].st = st; s->early[s->nearly].dur = blk.dur; s->early[s->nearly].p = c; s->early[s->nearly].n = blk.plen; s->nearly++; s->earlyBytes += blk.plen; } else { if (ne) s->early = ne; free(c); } } } /* (kept until the index says how each track is read; capped lower on low-RAM TVs) */
   else if (t) tap_keep(s, t, num, st, &blk);
   unlock(s);
 }
@@ -1003,8 +1011,10 @@ static void tap_element(Tap *tp, cu8 *b, long n, unsigned id, int il, int sl) {
   if (id == ID_TIMESTAMP) tap_stamp(tp, b + il + sl, n - il - sl); else tap_block(tp, b, n, id, il, sl); }
 void mkv_tap_feed(void *st, const unsigned char *p, long n) {
   Tap *tp = st; MkvSession *s = tp ? tp->s : NULL; if (!s || s->dead) return;
-  if (!s->listed) { if (s->state == MKV_FALLBACK) return; /* the tracks not known yet: these bytes held until they are (past 16 MB: let go, the next Cluster looked for after) */
-    if (!tp->preOver && tp->pn + n <= 16L << 20) { if (tp->pn + n > tp->pcap) { long nc = (tp->pn + n) * 2; if (nc > 16L << 20) nc = 16L << 20; unsigned char *nb = realloc(tp->pre, (size_t)nc); if (!nb) { tp->preOver = 1; tp->pos += tp->pn + n; free(tp->pre); tp->pre = NULL; tp->pn = tp->pcap = 0; return; } tp->pre = nb; tp->pcap = nc; } memcpy(tp->pre + tp->pn, p, (size_t)n); tp->pn += n; }
+  if (!s->listed) { if (s->state == MKV_FALLBACK) return; /* the tracks not known yet: these bytes held until they are (capped lower on low-RAM TVs) */
+    int lowRam = plat_mem_total_mb() > 0 && plat_mem_total_mb() < 1800;
+    long preCap = lowRam ? (4L << 20) : (16L << 20);
+    if (!tp->preOver && tp->pn + n <= preCap) { if (tp->pn + n > tp->pcap) { long nc = (tp->pn + n) * 2; if (nc > preCap) nc = preCap; unsigned char *nb = realloc(tp->pre, (size_t)nc); if (!nb) { tp->preOver = 1; tp->pos += tp->pn + n; free(tp->pre); tp->pre = NULL; tp->pn = tp->pcap = 0; return; } tp->pre = nb; tp->pcap = nc; } memcpy(tp->pre + tp->pn, p, (size_t)n); tp->pn += n; }
     else if (!tp->preOver) { tp->preOver = 1; tp->pos += tp->pn + n; free(tp->pre); tp->pre = NULL; tp->pn = tp->pcap = 0; }
     else tp->pos += n;
     return; }

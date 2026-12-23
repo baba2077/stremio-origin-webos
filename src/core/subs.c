@@ -167,7 +167,11 @@ const char *subs_lang_canon(const char *code, char *out, size_t cap) { char k[16
   if (!a && !lookup(LANGS, k)) { const char *c = code_of_name(code); if (c) { base_code(c, k, sizeof k); a = lookup(ALIAS, k); } } /* (a name, not a code: its code) */
   snprintf(out, cap, "%s", a ? a : k); return out; }
 int subs_lang_match(const char *a, const char *b) { if (!a || !b || !*a || !*b) return 0; char x[16], y[16]; return !strcmp(subs_lang_canon(a, x, sizeof x), subs_lang_canon(b, y, sizeof y)); }
-const char *subs_lang_name(const char *code) { char k[16]; base_code(code, k, sizeof k); return *k ? lookup(LANGS, k) : NULL; }
+const char *subs_lang_name(const char *code) { char k[16]; base_code(code, k, sizeof k); if (!*k) return NULL;
+  const char *n = lookup(LANGS, k); if (n) return n;
+  n = lookup(SUBNAMES, k); if (n) return n;
+  const char *c = code_of_name(code); if (c) { base_code(c, k, sizeof k); return lookup(LANGS, k); }
+  return NULL; }
 const char *subs_sub_name(const char *code) { char k[16]; base_code(code, k, sizeof k); if (!*k) return NULL; const char *n = lookup(SUBNAMES, k); return n ? n : lookup(LANGS, k); }
 
 /* ---- fetching on a thread of their own ----

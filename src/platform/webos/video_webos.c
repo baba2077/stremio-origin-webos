@@ -24,6 +24,7 @@
 #include "core/video.h"
 #include "platform/plat.h"
 #include "platform/webos/ssreq.h"
+#include "platform/webos/srcinfo.h"
 #include <SDL2/SDL.h>
 #include <math.h>
 #include <dlfcn.h>
@@ -61,7 +62,7 @@ static volatile unsigned session;
 static struct {
   char mediaId[64]; VidState st; int live, loaded, ended, error, playing, pausedByUs, audioUnsup;
   char err[160]; double pos, dur, bufEnd, fps; int w, h, rate; long bits; char hdr[24], scan[24];
-  VidTrack aud[16]; int naud; VidTrack txt[24]; int ntxt; int curAud, curTxt;
+  VidTrack aud[WEBOS_MAX_AUD]; int naud; VidTrack txt[WEBOS_MAX_TXT]; int ntxt; int curAud, curTxt;
   int bindWanted, died, diedBehind;
   long sei[12]; int vui[3], seiOk; /* an HDR10 film's mastering values and colour description, as the pipeline's videoInfo gave them (SEI_KEYS order) */
 } S;
@@ -82,7 +83,7 @@ static double seekTarget = -1; static Uint32 seekAt; static int seekRefusedTries
 static struct { int on; double at; int aud, txt, pause; } resume; /* pause: paused again once loaded (a film that died behind another app, paused: #69) */
 extern int app_behind(void); /* core/away.c */
 
-static void log_payload(const char *what, const char *p) { if (!p) return; size_t n = strlen(p); while (n && (p[n - 1] == '\n' || p[n - 1] == ' ')) n--; size_t cap = strstr(p, "videoInfo") ? 3000 : 600; fprintf(stderr, "[video] %s %.*s\n", what, (int)(n > cap ? cap : n), p); } /* (the stream's own description whole: container, codecs, size, rate, HDR) */
+static void log_payload(const char *what, const char *p) { if (!p) return; size_t n = strlen(p); while (n && (p[n - 1] == '\n' || p[n - 1] == ' ')) n--; size_t cap = (strstr(p, "videoInfo") || strstr(p, "sourceInfo")) ? 3000 : 600; fprintf(stderr, "[video] %s %.*s\n", what, (int)(n > cap ? cap : n), p); } /* (the stream's own description whole: container, codecs, size, rate, HDR) */
 static bool log_reply(LSHandle *h, LSMessage *m, void *u) { (void)h; (void)u; log_payload("reply", lsPayload(m)); return true; }
 static int call_uri(const char *uri, const char *payload, LSFilterFunc cb, void *ctx) {
   if (!bus) return 0; char err[256]; memset(err, 0, sizeof err); if (lsErrInit) lsErrInit(err); unsigned long tok = 0;
@@ -97,15 +98,9 @@ static double num_of(const char *p, const char *key) {
   while ((q = strstr(q, key))) { const char *v = q + n; while (*v == ' ') v++; if ((*v >= '0' && *v <= '9') || *v == '-' || *v == '.') return atof(v); q += n; }
   return -1;
 }
-static double num_in(const char *p, const char *end, const char *key) { /* the same, only inside [p, end] */
-  size_t n = strlen(key); const char *q = p;
-  while ((q = strstr(q, key)) && q <= end) { const char *v = q + n; while (*v == ' ') v++; if ((*v >= '0' && *v <= '9') || *v == '-' || *v == '.') return atof(v); q += n; }
-  return -1;
-}
 static void str_in(const char *p, const char *end, const char *key, char *out, size_t cap) {
   out[0] = 0; const char *q = strstr(p, key); if (!q || (end && q > end)) return; q += strlen(key); size_t i = 0; while (*q && *q != '"' && i + 1 < cap) out[i++] = *q++; out[i] = 0;
 }
-static const char *obj_end(const char *o) { int d = 0, inStr = 0; for (; *o; o++) { if (inStr) { if (*o == '\\' && o[1]) o++; else if (*o == '"') inStr = 0; continue; } if (*o == '"') inStr = 1; else if (*o == '{') d++; else if (*o == '}') { if (--d == 0) return o; } } return NULL; }
 static SDL_Rect to_surface(int x, int y, int w, int h) { SDL_Rect r = { x * surfW / 1920, y * surfH / 1080, w * surfW / 1920, h * surfH / 1080 }; return r; }
 /* the ACB path (webOS 3/4): a partial rectangle (a letterboxed film, a crop) is given in the drawable's pixels, as the
    window is (it was given in a 1280x720 space, and on a webOS 4.5 set with a 1920x1080 drawable the film drew at two
@@ -235,21 +230,14 @@ static void apply_plane_now(const PlaneReq *q) { /* the window or the crop, now 
 
 /* ---- the pipeline's events ---- */
 static void parse_tracks(const char *p) {
-  S.naud = 0; S.ntxt = 0;
-  const char *a = strstr(p, "\"audioTrackInfo\"");
-  if (a) { const char *o = strchr(a, '['); while (o && *o && S.naud < 16) { o++; while (*o == ' ' || *o == ',' || *o == '\n') o++; if (*o != '{') break; const char *e = obj_end(o); if (!e) break;
-      VidTrack *t = &S.aud[S.naud]; memset(t, 0, sizeof *t); str_in(o, e, "\"language\":\"", t->lang, sizeof t->lang); if (!strcmp(t->lang, "(null)")) t->lang[0] = 0;
-      char codec[16]; str_in(o, e, "\"codec\":\"", codec, sizeof codec); char imm[16]; str_in(o, e, "\"immersive\":\"", imm, sizeof imm);
-      double ch = num_in(o, e, "\"channels\":");
-      snprintf(t->name, sizeof t->name, "%s%s%s", codec, ch == 6 ? " 5.1" : ch == 8 ? " 7.1" : ch == 2 ? " 2.0" : "", strcasecmp(imm, "ATMOS") ? "" : " Atmos");
-      snprintf(t->codec, sizeof t->codec, "%s", codec); t->channels = ch > 0 ? (int)ch : 0;
-      t->idx = S.naud; S.naud++; o = e; } }
-  const char *s = strstr(p, "\"subtitleTrackInfo\"");
-  if (s) { const char *o = strchr(s, '['); while (o && *o && S.ntxt < 24) { o++; while (*o == ' ' || *o == ',' || *o == '\n') o++; if (*o != '{') break; const char *e = obj_end(o); if (!e) break;
-      VidTrack *t = &S.txt[S.ntxt]; memset(t, 0, sizeof *t); str_in(o, e, "\"language\":\"", t->lang, sizeof t->lang); if (!strcmp(t->lang, "(null)")) t->lang[0] = 0; /* this pipeline never names them: the file's own tracks do (mkvsubs) */
-      double tn = num_in(o, e, "\"trackNum\":"); t->idx = tn >= 0 ? (int)tn : S.ntxt;
-      S.ntxt++; o = e; } }
-  fprintf(stderr, "[video] tracks: audio %d, subtitles %d\n", S.naud, S.ntxt);
+  int cur = S.curAud;
+  int mask = webos_parse_source_info(p, S.aud, WEBOS_MAX_AUD, &S.naud, S.txt, WEBOS_MAX_TXT, &S.ntxt, &cur);
+  if (mask & 1) S.curAud = cur;
+  fprintf(stderr, "[video] tracks: audio %d, subtitles %d (mask %d)\n", S.naud, S.ntxt, mask);
+  if (mask & 1) for (int i = 0; i < S.naud; i++) {
+    fprintf(stderr, "[video]   aud[%d]: lang=\"%s\" codec=\"%s\" ch=%d name=\"%s\"\n",
+            S.aud[i].idx, S.aud[i].lang, S.aud[i].codec, S.aud[i].channels, S.aud[i].name);
+  }
 }
 static double posAt; /* (s, SDL clock) when S.pos was last set; under mu */
 /* the position stands still from a seek or a buffering start until the picture runs again: the TV's own time has moved
@@ -402,7 +390,13 @@ void video_unload(void) { resume.on = 0; resume.pause = 0; S.diedBehind = 0; tim
 /* an HLS playlist's address: .m3u8 / .m3u at the end of its path, or .m3u8 anywhere in it (as the player tells HLS);
    our own converted streams (127.0.0.1 /h/) stay as they are */
 static int hls_address(const char *u) {
-  if (!strncmp(u, "http://127.0.0.1:", 17) && strstr(u, "/h/")) { extern int best_tv_lacks_dts(void); if (!best_tv_lacks_dts()) return 0; } /* (#43: a 2025 set never completes our converted playlist's load left to guess: named HLS there, as its live streams) */
+  if (!strncmp(u, "http://127.0.0.1:", 17) && strstr(u, "/h/")) {
+    extern int best_tv_lacks_dts(void);
+    const char *d = plat_device_name(), *v = d ? strstr(d, "webOS ") : NULL;
+    int major = v ? atoi(v + 6) : 0;
+    if (major >= 10 || best_tv_lacks_dts()) return strstr(u, ".m3u8") != NULL;
+    return 0;
+  } /* (#43: webOS 25+ never completes our converted playlist's load left to guess: named HLS there, even on 2024 models upgraded to webOS 25) */
   const char *q = strpbrk(u, "?#"); size_t n = q ? (size_t)(q - u) : strlen(u);
   return (n > 5 && !strncasecmp(u + n - 5, ".m3u8", 5)) || (n > 4 && !strncasecmp(u + n - 4, ".m3u", 4)) || strstr(u, ".m3u8") != NULL;
 }
