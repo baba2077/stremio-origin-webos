@@ -17,6 +17,7 @@ SDK="${SDK:-$ORIGIN_BUILD/sdk/arm-webos-linux-gnueabi_sdk-buildroot/arm-webos-li
 VERSION=7.1.1
 SHA256=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
 TARBALL="$ORIGIN_BUILD/src/ffmpeg-$VERSION.tar.xz"
+mkdir -p "$ORIGIN_BUILD/src"
 [ -f "$TARBALL" ] || curl -fsSL -o "$TARBALL" "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
 echo "$SHA256  $TARBALL" | shasum -a 256 -c - >/dev/null
 SRC="$W/ffmpeg-$VERSION"; [ -f "$SRC/configure" ] || tar -xJf "$TARBALL" -C "$W"
@@ -28,10 +29,10 @@ if [ "$(cat "$SRC/.sb-hevc-patch" 2>/dev/null)" != "$(shasum "$HPATCH" | cut -c1
 fi
 B="$W/build-$TARGET"; P="$W/prefix-$TARGET"
 # What the converter needs and nothing more: the DTS decoder (the core only is decoded, never the lossless XLL
-# extension), TrueHD / MLP, the AC3 encoder, the Matroska and MP4 readers, the MPEG-TS writer, the parsers and the
+# extension), TrueHD / MLP, Opus / FLAC / Vorbis / PCM (for tracks webOS omits or rejects), the AC3 encoder, the Matroska and MP4 readers, the MPEG-TS writer, the parsers and the
 # bitstream filters that turn Matroska's length-prefixed H.264 / HEVC into the start-code form MPEG-TS carries.
-COMPONENTS="--disable-everything --enable-decoder=dca,truehd,mlp --enable-encoder=ac3 --enable-demuxer=matroska,mov --enable-muxer=mpegts,adts \
-  --enable-parser=dca,h264,hevc,ac3,aac,mlp --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,dca_core"
+COMPONENTS="--disable-everything --enable-decoder=dca,truehd,mlp,opus,flac,vorbis,pcm_s16le,pcm_s24le,pcm_s16be,pcm_s24be --enable-encoder=ac3 --enable-demuxer=matroska,mov --enable-muxer=mpegts,adts \
+  --enable-parser=dca,h264,hevc,ac3,aac,mlp,opus,flac --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,dca_core"
 # The H.264 and HEVC decoders too, for seek previews (LGPL as the rest, no scaler). In every build, releases too (the
 # owner's decision, 2026-11-13); SBD_PREVIEW=0 leaves them out, and a library without them simply has no previews.
 PV=""; if [ "${SBD_PREVIEW:-1}" = 1 ]; then COMPONENTS="$COMPONENTS --enable-decoder=h264,hevc"; PV="-prev"; fi
@@ -61,7 +62,7 @@ PSUM="$(shasum "$ROOT/tools/dts/ffmpeg-hevc-ps-order.patch" | cut -c1-12)"   # (
 if [ ! -f "$P/lib/libavformat.a" ] || [ "$(cat "$B/.conf" 2>/dev/null)" != "$CONF $XC $PSUM" ]; then
   echo "== FFmpeg $VERSION ($TARGET)"
   (cd "$B" && "$SRC/configure" --prefix="$P" $CONF --extra-cflags="$XC" --extra-ldflags="$XL" >/dev/null \
-    && { [ "$TARGET" != webos ] || sed -i '' 's/#define HAVE_SYSCTL 1/#define HAVE_SYSCTL 0/' config.h; } \
+    && { [ "$TARGET" != webos ] || (sed 's/#define HAVE_SYSCTL 1/#define HAVE_SYSCTL 0/' config.h > config.h.tmp && mv config.h.tmp config.h); } \
     && make -j"${FFMPEG_JOBS:-4}" >/dev/null && make install >/dev/null)   # (the compiler's newer libc headers make configure see a sysctl glibc 2.17 never had)
   echo "$CONF $XC $PSUM" > "$B/.conf"
 fi

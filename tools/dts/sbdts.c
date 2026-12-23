@@ -31,6 +31,7 @@
 #include <libavutil/avstring.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/pixdesc.h>
+#include "dvstrip.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,7 +63,7 @@ struct SbdSrc {
   int vEof, aEof, needKey; double keyAt;
   int64_t grid; int gridOn; double audioFrom;
   size_t peak; sbd_stats *st;
-  int copyA, dv81; uint8_t desc[16]; int descLen; /* desc: the video's PMT descriptors (Dolby Vision), descLen 0 none */
+  int copyA, dv81, stripDv; uint8_t desc[16]; int descLen; /* desc: the video's PMT descriptors (Dolby Vision), descLen 0 none */
   uint8_t *nal; size_t nalCap; uint8_t tsb[188 * 2]; int tsc; uint8_t *wb; int wbCap;
 };
 
@@ -175,6 +176,13 @@ static void video_out(SbdSrc *s, AVPacket *p) {
     if (dv_frame(s, p->data, p->size, &on)) { if (!on) { av_packet_free(&p); return; }
       if (on > p->size) { if (av_grow_packet(p, on - p->size) < 0) { av_packet_free(&p); return; } } else av_shrink_packet(p, on);
       if (av_packet_make_writable(p) < 0) { av_packet_free(&p); return; } memcpy(p->data, s->nal, (size_t)on); } }
+  else if (s->stripDv) { int on = 0; /* non-DV TV: strip DV RPU/EL NALUs, keep HDR10/HDR10+ SEI verbatim */
+    if ((size_t)p->size > s->nalCap) { uint8_t *nb = av_realloc(s->nal, (size_t)p->size); if (nb) { s->nal = nb; s->nalCap = (size_t)p->size; } }
+    if (s->nal && sbd_strip_dv_annexb(p->data, p->size, s->nal, s->nalCap, &on, &s->st->elDropped)) {
+      if (!on) { av_packet_free(&p); return; }
+      av_shrink_packet(p, on);
+      if (av_packet_make_writable(p) < 0) { av_packet_free(&p); return; }
+      memcpy(p->data, s->nal, (size_t)on); } }
   double t = p->pts * av_q2d(s->vtb);
   if (s->runSeg >= 0 && (p->flags & AV_PKT_FLAG_KEY)) while (s->curVSeg + 1 < s->nseg && t >= s->seg[s->curVSeg + 1] - EPS) s->curVSeg++; /* a keyframe opening the next segment */
   p->dts = AV_NOPTS_VALUE;
@@ -269,6 +277,7 @@ static int mux_open(SbdSrc *s, char *err, int errn) {
   s->oc->pb = avio_alloc_context(b, 32 * 1024, 1, s, NULL, out_write, NULL); if (!s->oc->pb) { av_free(b); return -1; }
   AVStream *v = avformat_new_stream(s->oc, NULL), *a = avformat_new_stream(s->oc, NULL); if (!v || !a) return -1;
   avcodec_parameters_copy(v->codecpar, s->bsf->par_out); v->codecpar->codec_tag = 0; v->time_base = (AVRational){ 1, 90000 };
+  if (s->stripDv) av_packet_side_data_remove(v->codecpar->coded_side_data, &v->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
   if (s->copyA) avcodec_parameters_copy(a->codecpar, s->ic->streams[s->ai]->codecpar); else avcodec_parameters_from_context(a->codecpar, s->enc);
   a->codecpar->codec_tag = 0; a->time_base = (AVRational){ 1, 90000 };
   { const AVDictionaryEntry *l = av_dict_get(s->ic->streams[s->ai]->metadata, "language", NULL, 0); if (l) av_dict_set(&a->metadata, "language", l->value, 0); }
@@ -329,26 +338,41 @@ static SbdSrc *sbd_open(sbd_read rd, void *ud, long long size, int audioOrd, int
   /* the picture's Dolby Vision, from the container (Matroska's BlockAdditionMapping, MP4's dvcC / dvvC) */
   { const AVPacketSideData *sd = av_packet_side_data_get(V->codecpar->coded_side_data, V->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
     const AVDOVIDecoderConfigurationRecord *dv = sd && sd->size >= sizeof *dv ? (const void *)sd->data : NULL;
-    if (dv && V->codecpar->codec_id == AV_CODEC_ID_HEVC && dv->rpu_present_flag && dv->bl_present_flag) {
-      s->info.dvIn = dv->dv_profile;
+    if (dv && V->codecpar->codec_id == AV_CODEC_ID_HEVC) s->info.dvIn = dv->dv_profile;
+    if (flags & SBD_STRIP_DV) {
+      if (dv && dv->dv_profile == 5 && dv->dv_bl_signal_compatibility_id == 0) {
+        if (flags & SBD_COPYAUDIO) { snprintf(err, errn, "Dolby Vision profile 5 has no HDR10 base layer"); goto fail; }
+        s->descLen = 0; s->info.dvOut = 0;
+      } else if (V->codecpar->codec_id == AV_CODEC_ID_HEVC) {
+        s->stripDv = 1; s->descLen = 0; s->info.dvOut = 0;
+      }
+    } else if (dv && V->codecpar->codec_id == AV_CODEC_ID_HEVC && dv->rpu_present_flag && dv->bl_present_flag) {
       if (dv->dv_profile == 7 && (flags & SBD_DV81)) { s->dv81 = 1; s->info.dvOut = 8; dv_desc(s, 8, dv->dv_level, 1); }   /* 8.1: an HDR10 base */
-      else if ((dv->dv_profile == 8 || dv->dv_profile == 5) && !dv->el_present_flag) { s->info.dvOut = dv->dv_profile; dv_desc(s, dv->dv_profile, dv->dv_level, dv->dv_bl_signal_compatibility_id); } } }
+      else if ((dv->dv_profile == 8 || dv->dv_profile == 5) && !dv->el_present_flag) { s->info.dvOut = dv->dv_profile; dv_desc(s, dv->dv_profile, dv->dv_level, dv->dv_bl_signal_compatibility_id); }
+    } }
   if ((flags & SBD_DV81) && !s->dv81) { snprintf(err, errn, "not a Dolby Vision profile 7 picture"); goto fail; }
   if (flags & SBD_COPYAUDIO) { /* the track as it is: one the TS writer can carry */
     enum AVCodecID c = A->codecpar->codec_id;
-    if (c != AV_CODEC_ID_AC3 && c != AV_CODEC_ID_EAC3 && c != AV_CODEC_ID_AAC && c != AV_CODEC_ID_DTS && c != AV_CODEC_ID_TRUEHD && c != AV_CODEC_ID_MP3 && c != AV_CODEC_ID_MP2) {
-      snprintf(err, errn, "%s can't go in the stream as it is", avcodec_get_name(c)); goto fail; }
-    s->copyA = 1; s->info.outCh = A->codecpar->ch_layout.nb_channels; s->outRate = A->codecpar->sample_rate > 0 ? A->codecpar->sample_rate : 48000;
-    s->pk = av_packet_alloc(); if (!s->pk) { snprintf(err, errn, "out of memory"); goto fail; }
-    goto index;
+    int canCopy = (c == AV_CODEC_ID_AC3 || c == AV_CODEC_ID_EAC3 || c == AV_CODEC_ID_AAC || c == AV_CODEC_ID_MP3 || c == AV_CODEC_ID_MP2) ||
+                  (!(flags & SBD_STRIP_DV) && (c == AV_CODEC_ID_DTS || c == AV_CODEC_ID_TRUEHD));
+    if (canCopy) {
+      s->copyA = 1; s->info.outCh = A->codecpar->ch_layout.nb_channels; s->outRate = A->codecpar->sample_rate > 0 ? A->codecpar->sample_rate : 48000;
+      s->pk = av_packet_alloc(); if (!s->pk) { snprintf(err, errn, "out of memory"); goto fail; }
+      goto index;
+    }
+    if (!((flags & SBD_STRIP_DV) && avcodec_find_decoder(c))) {
+      snprintf(err, errn, "%s can't go in the stream as it is", avcodec_get_name(c)); goto fail;
+    }
   }
   /* the sound: decoded, then AC3 */
   const AVCodec *dc = avcodec_find_decoder(A->codecpar->codec_id);
   if (!dc) { snprintf(err, errn, "no decoder for this sound"); goto fail; }
   s->dec = avcodec_alloc_context3(dc); avcodec_parameters_to_context(s->dec, A->codecpar); s->dec->pkt_timebase = s->atb;
-  AVDictionary *o = NULL; int six = A->codecpar->ch_layout.nb_channels >= 6 || A->codecpar->codec_id != AV_CODEC_ID_DTS || !A->codecpar->ch_layout.nb_channels;
+  AVDictionary *o = NULL; int ch = A->codecpar->ch_layout.nb_channels;
+  int isThd = A->codecpar->codec_id == AV_CODEC_ID_TRUEHD || A->codecpar->codec_id == AV_CODEC_ID_MLP;
+  int six = ch >= 6 || (!ch && isThd);
   if (A->codecpar->codec_id == AV_CODEC_ID_DTS) av_dict_set(&o, "core_only", "1", 0); /* the extension's lossless layers cost most of the CPU and AC3 can't carry them */
-  else av_dict_set(&o, "downmix", "5.1(side)", 0);                                    /* TrueHD: its own 5.1 presentation, not the 7.1 / objects one */
+  else if (isThd) av_dict_set(&o, "downmix", "5.1(side)", 0);                        /* TrueHD: its own 5.1 presentation, not the 7.1 / objects one */
   if ((r = avcodec_open2(s->dec, dc, &o)) < 0) { av_dict_free(&o); say(err, errn, "sound decoder", r); goto fail; } av_dict_free(&o);
   int ir = A->codecpar->sample_rate; s->outRate = ir == 48000 || ir == 44100 || ir == 32000 ? ir : 48000; s->info.outCh = six ? 6 : 2;
   if (enc_open(s, err, errn) < 0) goto fail;
@@ -375,9 +399,10 @@ index:
   s->info.indexed = indexed; s->info.nseg = s->nseg; s->info.width = V->codecpar->width; s->info.height = V->codecpar->height;
   s->info.inCh = A->codecpar->ch_layout.nb_channels; s->info.outKbps = s->enc ? (int)(s->enc->bit_rate / 1000) : (int)(A->codecpar->bit_rate / 1000);
   snprintf(s->info.vcodec, sizeof s->info.vcodec, "%s", avcodec_get_name(V->codecpar->codec_id)); snprintf(s->info.acodec, sizeof s->info.acodec, "%s", avcodec_get_name(A->codecpar->codec_id));
-  { char pic[40] = ""; if (s->dv81) snprintf(pic, sizeof pic, "Dolby Vision 7 as 8.1, "); else if (s->info.dvOut) snprintf(pic, sizeof pic, "Dolby Vision %d, ", s->info.dvOut);
+  { char pic[40] = ""; if (s->dv81) snprintf(pic, sizeof pic, "Dolby Vision 7 as 8.1, "); else if (s->stripDv) snprintf(pic, sizeof pic, "HDR10 base (DV stripped), "); else if (s->info.dvOut) snprintf(pic, sizeof pic, "Dolby Vision %d, ", s->info.dvOut);
     if (s->copyA) snprintf(s->info.path, sizeof s->info.path, "%s%s %d ch copied", pic, avcodec_get_name(A->codecpar->codec_id), s->info.outCh);
-    else snprintf(s->info.path, sizeof s->info.path, "%s%s decoded, AC3 %s %d kb/s", pic, A->codecpar->codec_id == AV_CODEC_ID_DTS ? "DTS core" : "TrueHD 5.1", s->info.outCh >= 6 ? "5.1" : "2.0", s->info.outKbps); }
+    else { const char *srcName = A->codecpar->codec_id == AV_CODEC_ID_DTS ? "DTS core" : isThd ? "TrueHD 5.1" : avcodec_get_name(A->codecpar->codec_id);
+      snprintf(s->info.path, sizeof s->info.path, "%s%s decoded, AC3 %s %d kb/s", pic, srcName, s->info.outCh >= 6 ? "5.1" : "2.0", s->info.outKbps); } }
   return s;
 fail:
   src_free(s); return NULL;
