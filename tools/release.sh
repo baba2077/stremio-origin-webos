@@ -13,8 +13,8 @@ export SB_RELEASE=1 # (built for people: development-only switches, such as the 
 VER="${1:?usage: tools/release.sh VERSION [site-dir]}"
 SITE="${2:-$ROOT/../stremioorigin-site}"
 ID=tv.stremioorigin.app
-BASE="https://stremio-origin.github.io/webos"
-SRC="https://github.com/stremio-origin/webos"
+BASE="https://baba2077.github.io/stremio-origin-webos"
+SRC="https://github.com/baba2077/stremio-origin-webos"
 [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must look like 1.0.1"; exit 1; }
 mkdir -p "$SITE"
 
