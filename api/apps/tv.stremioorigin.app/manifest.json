@@ -1,21 +1,14 @@
 {
   "id": "tv.stremioorigin.app",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "type": "native",
   "title": "Stremio Origin",
   "appDescription": "A native app for Stremio addons, written in C. You bring the account and addons; it ships empty. 28 languages. Unofficial.",
   "iconUri": "https://baba2077.github.io/stremio-origin-webos/icon.png",
   "sourceUrl": "https://github.com/baba2077/stremio-origin-webos",
   "rootRequired": false,
-  "ipkUrl": "https://baba2077.github.io/stremio-origin-webos/tv.stremioorigin.app_1.2.4_arm.ipk",
+  "ipkUrl": "https://baba2077.github.io/stremio-origin-webos/tv.stremioorigin.app_1.2.5_arm.ipk",
   "ipkHash": {
-    "sha256": "69370ff24cf06c74f115b9ca6cb11cf89e63852a2ff23340238b09eecb3daf44"
-  },
-  "notes": [
-    "Added a Discover language filter pill with 35 languages (All languages to return to addon catalogs)",
-    "Backed language filtering with IMDb GraphQL paging across Popular, New, Featured, genres, and years",
-    "Restored Mark as watched as its own round eye button that expands with text on focus",
-    "Decoupled the heart mark pill to hold Love, Like, and Not for me",
-    "Cleared resume state and Continue Watching entries cleanly on watched/unwatched toggles"
-  ]
+    "sha256": "62861bd752c5c3cd5729323af91c54832411999782363a5ee39c1237e7c07b61"
+  }
 }
