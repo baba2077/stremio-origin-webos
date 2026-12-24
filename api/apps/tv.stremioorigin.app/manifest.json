@@ -1,21 +1,21 @@
 {
   "id": "tv.stremioorigin.app",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "type": "native",
   "title": "Stremio Origin",
   "appDescription": "A native app for Stremio addons, written in C. You bring the account and addons; it ships empty. 28 languages. Unofficial.",
   "iconUri": "https://baba2077.github.io/stremio-origin-webos/icon.png",
   "sourceUrl": "https://github.com/baba2077/stremio-origin-webos",
   "rootRequired": false,
-  "ipkUrl": "https://baba2077.github.io/stremio-origin-webos/tv.stremioorigin.app_1.2.3_arm.ipk",
+  "ipkUrl": "https://baba2077.github.io/stremio-origin-webos/tv.stremioorigin.app_1.2.4_arm.ipk",
   "ipkHash": {
-    "sha256": "80548b80d9cf50432b4a4ab2eb88f5b3a274860e470251a484606036eb92a907"
+    "sha256": "69370ff24cf06c74f115b9ca6cb11cf89e63852a2ff23340238b09eecb3daf44"
   },
   "notes": [
-    "Fixed missing English audio tracks on webOS 25 and HDMI ARC PCM setups",
-    "Added Opus, FLAC, Vorbis, and PCM decoding to libsbdts",
-    "Fixed false HEVC 10-bit errors and enabled HDR10/HDR10+ base-layer playback for hybrid Dolby Vision streams",
-    "Hardened HTTP streaming and local proxy against mid-stream drops and expired CDN redirects",
-    "Tightened low-RAM thresholds and switched in-app auto-updates to baba2077/stremio-origin-webos"
+    "Added a Discover language filter pill with 35 languages (All languages to return to addon catalogs)",
+    "Backed language filtering with IMDb GraphQL paging across Popular, New, Featured, genres, and years",
+    "Restored Mark as watched as its own round eye button that expands with text on focus",
+    "Decoupled the heart mark pill to hold Love, Like, and Not for me",
+    "Cleared resume state and Continue Watching entries cleanly on watched/unwatched toggles"
   ]
 }
