@@ -57,8 +57,16 @@ int streams_open(void) { return S.open; }
 static void count_redo(void) { int n = 0; for (int g = 0; g < S.ng; g++) if (!S.groups[g].resume) n += S.groups[g].n; S.total = n; S.chipsLaid = 0; }
 static int count(void) { return S.total; }
 static void groups_clear(void) { for (int g = 0; g < S.ng; g++) free(S.groups[g].items); memset(S.groups, 0, sizeof S.groups); S.ng = 0; count_redo(); }
+void streams_invalidate(void) {
+  S.key[0] = 0; S.tok++; S.loading = 0;
+  if (!S.open) { groups_clear(); S.n = 0; S.idx = 0; S.nseen = 0; S.filter = -1; S.chipIdx = 0; S.nchips = 0; }
+}
+static int filter_chip_idx(void) {
+  for (int i = 0; i < S.nchips; i++) if (S.chips[i] == S.filter) return i;
+  return 0;
+}
 static void render_chips(void) { S.chipsLaid = 0;
-  int curG = S.chipIdx < S.nchips ? S.chips[S.chipIdx] : -1; S.nchips = 0; S.chips[S.nchips++] = -1;
+  int curG = (S.zone == 1 && S.chipIdx < S.nchips) ? S.chips[S.chipIdx] : S.filter; S.nchips = 0; S.chips[S.nchips++] = -1;
   for (int g = 0; g < S.ng; g++) if (S.groups[g].n && !S.groups[g].resume) S.chips[S.nchips++] = g;
   int k = 0; for (int i = 0; i < S.nchips; i++) if (S.chips[i] == curG) k = i; S.chipIdx = k;
 }
@@ -167,6 +175,22 @@ static int is_ep_list(void) { return S.ep[0] && strchr(S.vid, ':') != NULL; }
 static Item ep_item(void) { Item it; memset(&it, 0, sizeof it); snprintf(it.id, sizeof it.id, "%s", S.id); snprintf(it.type, sizeof it.type, "%s", S.type); snprintf(it.videoId, sizeof it.videoId, "%s", S.vid); it.ep = 1; return it; }
 static void ep_toggle(void) { Item it = ep_item(); sound_play(SND_TOGGLE); lib_toggle_watched(&it, js_arr(sb_meta_cached(S.type, S.id), "videos")); app_refresh_boards(); if (SCR == SCR_DETAIL) { extern void detail_refresh_watched(void); detail_refresh_watched(); } } /* (the episodes under the sheet ticked at once, not on the page's next visit) */
 static void ep_act(int a, int b) { (void)a; (void)b; S.zone = 2; ep_toggle(); }
+static void step_provider(int dir, int k) {
+  if (S.nchips <= 1) { if (dir < 0) streams_close(0); else nudge_start(&S.nudge, k); return; }
+  int cur = (S.zone == 1 && S.chipIdx < S.nchips) ? S.chipIdx : filter_chip_idx();
+  int nxt = cur + dir;
+  if (nxt < 0) { streams_close(0); return; }
+  if (nxt >= S.nchips) { nudge_start(&S.nudge, k); return; }
+  S.holding = 0;
+  S.chipIdx = nxt;
+  S.filter = S.chips[nxt];
+  S.idx = 0;
+  S.enterAt = app_now();
+  qt_set(&S.listY, 0);
+  fpill_snap(&S.pill);
+  sound_focus();
+  rebuild();
+}
 static int key(int k) {
   /* closed, yet still given the keys (a sheet left as the overlay after it closed: the tester's freeze on webOS 10, Back
      twice after a torrent episode, then every OK toggled the episode's Watched pill unseen and Back did nothing): it
@@ -181,18 +205,19 @@ static int key(int k) {
     else if (k == K_DOWN || k == K_UP) { float to = S.infoY.to + (k == K_DOWN ? 160 : -160); to = to < 0 ? 0 : to > mx ? mx : to; if (to == S.infoY.to) info_close(); else qt_to(&S.infoY, to, 0.24f); }
     return 1; }
   if (S.zone == 1) {
-    if (k == K_RIGHT) { if (S.chipIdx >= S.nchips - 1) { nudge_start(&S.nudge, k); return 1; } S.chipIdx++; S.filter = S.chips[S.chipIdx]; S.idx = 0; S.enterAt = app_now(); rebuild(); }
-    else if (k == K_LEFT) { if (S.chipIdx > 0) { S.chipIdx--; S.filter = S.chips[S.chipIdx]; S.idx = 0; S.enterAt = app_now(); rebuild(); } else streams_close(0); }
+    if (k == K_RIGHT) step_provider(1, k);
+    else if (k == K_LEFT) step_provider(-1, k);
     else if (k == K_DOWN || k == K_OK) { if (S.n) S.zone = 0; else if (k == K_DOWN) nudge_start(&S.nudge, k); }
     else if (k == K_UP) { if (is_ep_list()) { S.zone = 2; sound_focus(); } else nudge_start(&S.nudge, k); }
     else if (k == K_BACK) streams_close(0);
     return 1; }
   if (k == K_DOWN) { if (S.idx < S.n - 1) S.idx++; else nudge_start(&S.nudge, k); }
-  else if (k == K_UP) { if (S.idx > 0) S.idx--; else if (S.nchips > 1) S.zone = 1; else if (is_ep_list()) { S.zone = 2; sound_focus(); } else nudge_start(&S.nudge, k); }
-  else if (k == K_RIGHT) nudge_start(&S.nudge, k);
+  else if (k == K_UP) { if (S.idx > 0) S.idx--; else if (S.nchips > 1) { S.chipIdx = filter_chip_idx(); S.zone = 1; } else if (is_ep_list()) { S.zone = 2; sound_focus(); } else nudge_start(&S.nudge, k); }
+  else if (k == K_RIGHT) step_provider(1, k);
   else if (k == K_OK) { if (S.idx < S.n && S.kind[S.idx] != R_PLAIN) { S.holding = 1; S.swelled = 0; S.holdAt = app_now(); } /* a tap plays it, held: its details */
     else if (S.idx < S.n) play(S.idx); }
-  else if (k == K_LEFT || k == K_BACK) streams_close(0);
+  else if (k == K_LEFT) step_provider(-1, k);
+  else if (k == K_BACK) streams_close(0);
   return 1;
 }
 /* the row's header line: the addon's name lines joined into one compact line */
@@ -257,12 +282,13 @@ static void draw_chip_row(float x0, float y, int rtl) {
   if (!S.chipsLaid || S.chLg != i18n_gen()) { S.chipsLaid = 1; S.chLg = i18n_gen();
     for (int i = 0; i < S.nchips; i++) { chip_text(i, S.chLbl[i], sizeof S.chLbl[i], S.chCnt[i], sizeof S.chCnt[i]); ws[i] = 44 + text_width(S.chLbl[i], 24, 600, 0) + 10 + text_width(S.chCnt[i], 24, 600, 0); } }
   for (int i = 0; i < S.nchips; i++) { xs[i] = x; x += ws[i] + 6; }
-  float want = 0; if (S.zone == 1 && S.chipIdx < S.nchips) { float e = xs[S.chipIdx] + ws[S.chipIdx]; if (e > LW - 20) want = e - LW + 20; }
+  int cu = -1; for (int i = 0; i < S.nchips; i++) if (S.chips[i] == S.filter) cu = i;
+  int scIdx = (S.zone == 1 && S.chipIdx < S.nchips) ? S.chipIdx : cu;
+  float want = 0; if (scIdx >= 0 && scIdx < S.nchips) { float e = xs[scIdx] + ws[scIdx]; if (e > LW - 20) want = e - LW + 20; }
   qt_to(&S.chipsX, want, 0.24f);
   gfx_clip_push(x0 - 6, y - 6, LW + 12, 76);
   /* the focus highlight glides from tab to tab as the list's does; the current tab's underline follows it */
   if (S.zone == 1 && S.chipIdx < S.nchips) fpill_to(&S.chipPill, xs[S.chipIdx], 0, ws[S.chipIdx], 56, GLIDE_DUR); else fpill_hide(&S.chipPill);
-  int cu = -1; for (int i = 0; i < S.nchips; i++) if (S.chips[i] == S.filter) cu = i;
   if (cu >= 0) { float ux = xs[cu] + 20, uw = ws[cu] - 40; if (!S.ulOn) { qt_set(&S.ulX, ux); qt_set(&S.ulW, uw); S.ulOn = 1; } else { qt_to(&S.ulX, ux, GLIDE_DUR); qt_to(&S.ulW, uw, GLIDE_DUR); } } else S.ulOn = 0;
   #define CHIP_X(lx_, w_) (rtl ? x0 + LW - ((lx_) - S.chipsX.v) - (w_) : x0 + (lx_) - S.chipsX.v)
   { float nx = S.zone == 1 ? nudge_x(&S.nudge) : 0;

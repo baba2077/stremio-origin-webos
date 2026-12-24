@@ -9,4 +9,5 @@ int  streams_over_player(void);       /* shown there (it has the keys) */
 void streams_over_frame(float dt);    /* the player's side: ticked and drawn over the picture */
 int  streams_over_key(int k);
 int  streams_open(void);
+void streams_invalidate(void);
 #endif
