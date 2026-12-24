@@ -13,6 +13,8 @@
 #include "core/keys.h"
 #include "core/i18n.h"
 #include "core/tmdb.h"
+#include "core/disclang.h"
+#include "core/net.h"
 #include "ui/glass.h"
 #include "ui/icon.h"
 #include "ui/gfx.h"
@@ -233,9 +235,9 @@ static void slide_row(Row *r) {
   tween_to(&r->off, off, ly == LY_UNFOLD ? UF_T_COL : ly ? 0.3f : 0.18f, ly == LY_UNFOLD ? UF_EASE(r->off.on || r->fc.on) : EASE_ROW);
   if (r->popCol != r->col) { r->popCol = r->col; focus_pop(&r->pop); } /* the floating copy pops on every move */
 }
-/* ---- Discover's filters: a type, a genre, a decade (the rows asked again with them; the decade sorts the answers) ---- */
-static struct { char type[16], genre[48]; int cat, decade; /* the type, which of its catalogs, its genre (as the official Discover); decade: 0 (unused now) */
-  int open, which, idx, n, top; float listW, roomMax, ow[200], ox[200], rx0, rroom, rfull, hx, hw, sxd; Tween wt[3]; double restAt; Tween sx; int hFrom, hTo; Tween hk, ha; char opt[200][96]; Tween a; float cx[4], cw[4], y; int nchip; } FL;
+/* ---- Discover's filters: a type, a catalog, a genre, a language (the rows asked again with them; the decade sorts the answers) ---- */
+static struct { char type[16], genre[48], lang[12]; int cat, decade; /* the type, which of its catalogs, its genre (as the official Discover), its language; decade: 0 (unused now) */
+  int open, which, idx, n, top; float listW, roomMax, ow[200], ox[200], rx0, rroom, rfull, hx, hw, sxd; Tween wt[4]; double restAt; Tween sx; int hFrom, hTo; Tween hk, ha; char opt[200][96]; Tween a; float cx[4], cw[4], y; int nchip; } FL;
 static int item_year(const Item *it) { for (const char *p = it->metaLine; *p; p++) if (p[0] >= '1' && p[0] <= '2' && p[1] >= '0' && p[1] <= '9' && p[2] >= '0' && p[2] <= '9' && p[3] >= '0' && p[3] <= '9') { int y = atoi(p); if (y >= 1890 && y <= 2100) return y; } return 0; }
 static int year_ok(const Item *it) { if (!FL.decade) return 1; int y = item_year(it); if (!y) return 0; return FL.decade == 1 ? y < 1980 : y >= FL.decade && y < FL.decade + 10; }
 static void year_keep(ItemList *l) { if (!FL.decade || !l) return; int k = 0; for (int i = 0; i < l->n; i++) if (year_ok(&l->items[i])) l->items[k++] = l->items[i]; l->n = k; }
@@ -302,7 +304,9 @@ static void hero_soon(Board *b, int ms);
    the listing only grows at its end (a member's next titles wait until every member with more has answered) */
 #define DMEM 4
 static struct { CatalogDef def; ItemList all; int more, paging, skipAt; double pageAt; unsigned gen;
-  CatalogDef m[DMEM]; int nm; ItemList part[DMEM]; int used[DMEM], has[DMEM], mMore[DMEM], mSkip[DMEM], mWait[DMEM]; double askAt; } DS;
+  CatalogDef m[DMEM]; int nm; ItemList part[DMEM]; int used[DMEM], has[DMEM], mMore[DMEM], mSkip[DMEM], mWait[DMEM]; double askAt;
+  int langMode; unsigned langReq; char langCursor[1536]; } DS;
+static int filt_has_lang(void);
 static void disc_merge(void);
 static void on_disc_page1(ItemList *l, int more, void *ud);
 #define DUD(i) ((void *)(uintptr_t)(((DS.gen & 0x0fffffffu) << 4) | (unsigned)(i)))
@@ -346,6 +350,28 @@ static void on_disc_page1(ItemList *l, int more, void *ud) { /* one catalog: its
   itemlist_free(l); DS.mSkip[0] += got; if (!got || !add || !more || DS.all.n >= (MAXROWS - 2) * grid_n()) DS.more = 0;
   disc_grid(&boards[1]);
 }
+static void on_disc_lang(ItemList *l, int hasMore, const char *endCursor, void *ud) {
+  if ((unsigned)(uintptr_t)ud != DS.gen) { itemlist_free(l); return; }
+  DS.langReq = 0; DS.paging = 0;
+  if (!l) { itemlist_clear(&DS.all); DS.langCursor[0] = 0; DS.more = 0; disc_grid(&boards[1]); return; }
+  taste_hide_list(l);
+  itemlist_clear(&DS.all); DS.all = *l; free(l);
+  snprintf(DS.langCursor, sizeof DS.langCursor, "%s", endCursor ? endCursor : "");
+  DS.more = hasMore && DS.langCursor[0] && DS.all.n > 0 && DS.all.n < (MAXROWS - 2) * grid_n();
+  Board *b = &boards[1]; disc_grid(b); if (cur() == b) hero_soon(b, 0);
+}
+static void on_disc_lang_page(ItemList *l, int hasMore, const char *endCursor, void *ud) {
+  if ((unsigned)(uintptr_t)ud != DS.gen) { itemlist_free(l); return; }
+  DS.langReq = 0; DS.paging = 0;
+  if (!l) { DS.pageAt = app_now() + 10; return; }
+  taste_hide_list(l);
+  int add = 0; Item *g = realloc(DS.all.items, (size_t)(DS.all.n + l->n + 1) * sizeof(Item));
+  if (g) { DS.all.items = g; for (int i = 0; i < l->n; i++) { int dup = 0; for (int k = 0; k < DS.all.n && !dup; k++) dup = !strcmp(DS.all.items[k].id, l->items[i].id); if (!dup && l->items[i].id[0]) { DS.all.items[DS.all.n++] = l->items[i]; add++; } } }
+  itemlist_free(l);
+  snprintf(DS.langCursor, sizeof DS.langCursor, "%s", endCursor ? endCursor : "");
+  DS.more = hasMore && DS.langCursor[0] && add > 0 && DS.all.n < (MAXROWS - 2) * grid_n();
+  disc_grid(&boards[1]);
+}
 /* the members' titles into the listing, in turn, each once: only as far as every member that still has titles (or
    more to come) can give one, so nothing already shown moves */
 static void disc_merge(void) {
@@ -363,6 +389,12 @@ static void disc_merge(void) {
 static void disc_wait_tick(void) { if (!DS.nm || !DS.askAt || app_now() - DS.askAt < 5) return; int late = 0; for (int i = 0; i < DS.nm; i++) if (!DS.has[i]) { DS.has[i] = 1; DS.mMore[i] = 0; late = 1; } DS.askAt = 0; if (late) disc_merge(); }
 static void grid_carry(Board *b, int from, int to) { if (from < 0 || to < 0 || from >= b->n || to >= b->n || !b->rows[from].grid || !b->rows[to].grid) return; Row *t = &b->rows[to]; int c = b->rows[from].col; t->col = c < t->items.n ? c : t->items.n - 1; } /* (the listing's lines: straight up and down, the column kept) */
 static void disc_more(Board *b) { if (b->kind != 1 || !DS.more || DS.paging || app_now() < DS.pageAt || b->rowIdx < b->n - 3) return;
+  if (FL.lang[0] && filt_has_lang()) {
+    if (!DS.langCursor[0]) { DS.more = 0; return; }
+    DS.paging = 1;
+    DS.langReq = disclang_fetch(FL.type, DS.langMode, FL.genre, FL.lang, DS.langCursor, on_disc_lang_page, (void *)(uintptr_t)DS.gen);
+    return;
+  }
   if (DS.nm == 1) { DS.paging = 1; sb_catalog_page(&DS.m[0], DS.mSkip[0], on_disc_page1, DUD(0)); return; }
   int asked = 0; for (int i = 0; i < DS.nm; i++) if (DS.mMore[i] && DS.used[i] >= DS.part[i].n - grid_n()) { DS.mWait[i] = 1; asked = 1; sb_catalog_page(&DS.m[i], DS.mSkip[i], on_disc_page, DUD(i)); } /* (the members running low) */
   DS.paging = asked; }
@@ -392,7 +424,7 @@ static int disc_cat_genres(char (*out)[48], int max, int *req) {
   return n; }
 static int disc_catalog(void) { /* the strip's choice into the listing's members (as the official app starts: its first ones; with two types or more, All) */
   static char ty[8][16]; int nt = sb_disc_types(ty, 8); if (!nt) return 0; int okT = nt >= 2 && disc_all(); for (int i = 0; i < nt; i++) if (!strcmp(ty[i], FL.type)) okT = 1;
-  if (!okT) { snprintf(FL.type, sizeof FL.type, "%s", nt >= 2 ? "*" : ty[0]); FL.cat = 0; FL.genre[0] = 0; }
+  if (!okT) { snprintf(FL.type, sizeof FL.type, "%s", nt >= 2 ? "*" : ty[0]); FL.cat = 0; FL.genre[0] = 0; FL.lang[0] = 0; }
   DS.nm = 0;
   if (!disc_all()) { static CatalogDef cs[64]; int nc = sb_disc_cats(FL.type, cs, NULL, 64); if (!nc) return 0; if (FL.cat >= nc) FL.cat = 0;
     DS.m[0] = cs[FL.cat]; if (FL.genre[0]) sb_disc_with_genre(&DS.m[0], FL.genre); DS.nm = 1; return 1; }
@@ -411,8 +443,18 @@ static void load_catalog_rows(Board *b, int disc, int keep) {
   for (int i = 0; i < b->n; i++) row_clear(&b->rows[i]); b->n = 0; b->gen++;
   if (disc) { Row *f = row_add(b, "", 0, 0); if (f) { f->filt = 1; f->hidden = 0; } } /* Discover: the filter strip under the spotlight's dots */
   static CatalogDef defs[MAXROWS]; int nd = disc ? 0 : sb_home_defs(defs, MAXROWS - 1); /* (Discover: its listing, below) */
-  if (disc) { DS.gen++; itemlist_clear(&DS.all); for (int i = 0; i < DMEM; i++) { itemlist_clear(&DS.part[i]); DS.used[i] = DS.has[i] = DS.mMore[i] = DS.mSkip[i] = DS.mWait[i] = 0; } DS.more = DS.paging = 0; DS.skipAt = 0; DS.pageAt = 0; DS.askAt = 0;
-    if (disc_catalog()) { DS.askAt = app_now(); for (int i = 0; i < DS.nm; i++) sb_catalog_url(DS.m[i].url, DS.m[i].type, 100, on_disc, DUD(i)); fprintf(stderr, "[disc] %s %s (%d catalog%s)%s%s\n", FL.type, DS.m[0].title, DS.nm, DS.nm == 1 ? "" : "s", FL.genre[0] ? " · " : "", FL.genre); } } /* (one row kept for Continue Watching, or the strip) */
+  if (disc) { if (DS.langReq) { net_cancel(DS.langReq); DS.langReq = 0; } DS.langCursor[0] = 0; DS.langMode = 0;
+    DS.gen++; itemlist_clear(&DS.all); for (int i = 0; i < DMEM; i++) { itemlist_clear(&DS.part[i]); DS.used[i] = DS.has[i] = DS.mMore[i] = DS.mSkip[i] = DS.mWait[i] = 0; } DS.more = DS.paging = 0; DS.skipAt = 0; DS.pageAt = 0; DS.askAt = 0;
+    if (disc_catalog()) {
+      if (FL.lang[0] && filt_has_lang()) {
+        DS.langMode = disclang_mode_from_catalog(DS.m[0].title, DS.m[0].path);
+        DS.nm = 1; DS.askAt = 0;
+        DS.langReq = disclang_fetch(FL.type, DS.langMode, FL.genre, FL.lang, NULL, on_disc_lang, (void *)(uintptr_t)DS.gen);
+        fprintf(stderr, "[disc] %s %s · lang=%s%s%s\n", FL.type, DS.m[0].title, FL.lang, FL.genre[0] ? " · " : "", FL.genre);
+      } else {
+        DS.askAt = app_now(); for (int i = 0; i < DS.nm; i++) sb_catalog_url(DS.m[i].url, DS.m[i].type, 100, on_disc, DUD(i)); fprintf(stderr, "[disc] %s %s (%d catalog%s)%s%s\n", FL.type, DS.m[0].title, DS.nm, DS.nm == 1 ? "" : "s", FL.genre[0] ? " · " : "", FL.genre);
+      }
+    } } /* (one row kept for Continue Watching, or the strip) */
   /* Home: its rows in the person's order (core of Edit Home), a hidden one never made */
   static HomeSlot slots[MAXROWS + 3]; int ns = disc ? 0 : board_home_slots(slots, MAXROWS + 3);
   int all = editAll; /* (every row, the hidden ones too) */
@@ -1377,16 +1419,22 @@ void board_playing_mark(float x, float y, float h, float a) {
    pill with its value; OK on one opens its list under it */
 static int curOpt; static char optType[16][16]; /* the list's choice in use; the types behind the type list */
 static int disc_genres(char (*out)[48], int max, int *req) { return disc_cat_genres(out, max, req); }
+enum { FCH_TYPE = 0, FCH_CAT = 1, FCH_GENRE = 2, FCH_LANG = 3 };
+static int filt_has_genre(void) { char g[2][48]; int req; return disc_genres(g, 2, &req) > 0; }
+static int filt_has_lang(void) { return !FL.type[0] || !strcmp(FL.type, "*") || !strcmp(FL.type, "movie") || !strcmp(FL.type, "series"); }
+static int filt_chips(void) { return 2 + filt_has_genre() + filt_has_lang(); }
+static int filt_chip_kind(int i) { if (i == 0) return FCH_TYPE; if (i == 1) return FCH_CAT; if (i == 2) return filt_has_genre() ? FCH_GENRE : FCH_LANG; return FCH_LANG; }
 static const char *type_txt(const char *t) { return !strcmp(t, "*") ? T("All") : !strcmp(t, "movie") ? T("Films") : !strcmp(t, "series") ? T("Series") : t; }
 static const char *chip_txt(int i, char *buf, size_t cap) {
+  int k = filt_chip_kind(i);
   if (FL.open && FL.which == i && FL.idx >= 0 && FL.idx < FL.n) { /* open: the choice the highlight is on (a catalog without its addon) */
-    if (i == 1) { static CatalogDef cs[64]; int nc = disc_cats(cs, NULL, 64); if (FL.idx < nc) { snprintf(buf, cap, "%s", cs[FL.idx].title); return buf; } }
+    if (k == FCH_CAT) { static CatalogDef cs[64]; int nc = disc_cats(cs, NULL, 64); if (FL.idx < nc) { snprintf(buf, cap, "%s", cs[FL.idx].title); return buf; } }
     return FL.opt[FL.idx]; }
-  if (i == 0) return type_txt(FL.type[0] ? FL.type : "movie");
-  if (i == 1) { static CatalogDef cs[64]; int nc = disc_cats(cs, NULL, 64); if (!nc) return T("Catalog"); snprintf(buf, cap, "%s", cs[FL.cat < nc ? FL.cat : 0].title); return buf; }
-  return FL.genre[0] ? FL.genre : T("All genres");
+  if (k == FCH_TYPE) return type_txt(FL.type[0] ? FL.type : "movie");
+  if (k == FCH_CAT) { static CatalogDef cs[64]; int nc = disc_cats(cs, NULL, 64); if (!nc) return T("Catalog"); snprintf(buf, cap, "%s", cs[FL.cat < nc ? FL.cat : 0].title); return buf; }
+  if (k == FCH_GENRE) return FL.genre[0] ? FL.genre : T("All genres");
+  return FL.lang[0] ? T(disclang_label(FL.lang)) : T("All languages");
 }
-static int filt_chips(void) { char g[2][48]; int req; return disc_genres(g, 2, &req) > 0 ? 3 : 2; }
 static void filt_chip_focus(int r, int c) { Board *b = cur(); if (!b || r >= b->n) return; if (FL.open) { if (c == FL.which) FL.idx = -1; return; } /* (open: the pointer on its pill puts the highlight back on it) */ topNav.active = 0; if (spotOn(b)) { b->featOn = 0; b->featAt = 0; } b->rowIdx = r; b->rows[r].col = c; hero_soon(b, hs_ms(b)); }
 #define FL_PAD 12.0f        /* an open list: its gap from its pill */
 #define OPT_TW 520.0f       /* a choice's words at most this wide (an ellipsis after) */
@@ -1409,7 +1457,7 @@ static void hl_rect(int c, float *x, float *w) {
 }
 static float hl_over(float hx, float hw, float x, float w) { float l = hx > x ? hx : x, r = hx + hw < x + w ? hx + hw : x + w; return w > 0 && r > l ? (r - l) / w : 0; } /* how much of a box the highlight covers */
 static void filt_draw(Board *b, Row *r, int ri, float y, float rowA, int active) {
-  int rtl = app_rtl(), n = filt_chips(); if (r->col >= n) r->col = n - 1; float h = 56, cy = y + 24; char buf[3][96]; const char *t[3]; float tw[3], w[3], tot = 0;
+  int rtl = app_rtl(), n = filt_chips(); if (r->col >= n) r->col = n - 1; float h = 56, cy = y + 24; char buf[4][96]; const char *t[4]; float tw[4], w[4], tot = 0;
   gfx_opacity_push(rowA); FL.y = cy; FL.nchip = n;
   for (int i = 0; i < n; i++) { t[i] = chip_txt(i, buf[i], sizeof buf[i]); tw[i] = text_width(t[i], 24, 700, 0); float ww = 26 + tw[i] + 10 + 18 + 26;
     if (FL.wt[i].v < 1) tween_set(&FL.wt[i], ww); else if (fabsf(FL.wt[i].to - ww) > 0.5f) tween_to(&FL.wt[i], ww, 0.24f, EASE_ROW); tween_tick(&FL.wt[i], app_dt()); w[i] = FL.wt[i].v; /* (its words changed: it widens or narrows smoothly) */
@@ -1429,9 +1477,9 @@ static void filt_draw(Board *b, Row *r, int ri, float y, float rowA, int active)
   float hx = 0, hw = 0, hh = h, ha = FL.ha.v; { float ax, aw, bx2, bw2; hl_rect(FL.hFrom, &ax, &aw); hl_rect(FL.hTo, &bx2, &bw2); float g = FL.hk.v; if (aw <= 0) { ax = bx2; aw = bw2; } hx = ax + (bx2 - ax) * g; hw = aw + (bw2 - aw) * g;
     float ah = FL.hFrom >= 100 ? OPT_H : h, bh = FL.hTo >= 100 ? OPT_H : h; hh = ah + (bh - ah) * g; } /* (its height too: a choice is smaller than a pill) */
   /* the pills (quiet), the highlight over them, then their words (taking the highlight's colours where it lies) */
-  for (int i = 0; i < n; i++) { int set = i == 2 && FL.genre[0]; float px = FL.cx[i]; gfx_rrect(px, cy, w[i], h, h / 2, WHITE_A(active ? 24 : 18)); gfx_ring(px, cy, w[i], h, h / 2, set ? 2 : 1, set ? col_alpha(ACC2, 0.9f) : WHITE_A(36)); }
+  for (int i = 0; i < n; i++) { int ck = filt_chip_kind(i), set = (ck == FCH_GENRE && FL.genre[0]) || (ck == FCH_LANG && FL.lang[0]); float px = FL.cx[i]; gfx_rrect(px, cy, w[i], h, h / 2, WHITE_A(active ? 24 : 18)); gfx_ring(px, cy, w[i], h, h / 2, set ? 2 : 1, set ? col_alpha(ACC2, 0.9f) : WHITE_A(36)); }
   if (ha > 0.001f && hw > 1) { float nx = nudge_x(&r->nudge); int inLine = FL.hFrom >= 100 && FL.hTo >= 100 && FL.rroom > 1; if (inLine) gfx_clip_push(FL.rx0, cy - 8, FL.rroom, h + 16); lglass_accent(hx + nx, cy + (h - hh) / 2, hw, hh, hh / 2, ha); if (inLine) gfx_clip_pop(); } /* (along the choices: inside their room) */
-  for (int i = 0; i < n; i++) { int set = i == 2 && FL.genre[0]; float px = FL.cx[i], u = hl_over(hx, hw, px, w[i]) * ha;
+  for (int i = 0; i < n; i++) { int ck = filt_chip_kind(i), set = (ck == FCH_GENRE && FL.genre[0]) || (ck == FCH_LANG && FL.lang[0]); float px = FL.cx[i], u = hl_over(hx, hw, px, w[i]) * ha;
     uint32_t tc = col_mix(WHITE_A(set ? 255 : 225), ACC_FG, u); float tx = rtl ? px + w[i] - 26 - tw[i] : px + 26;
     gfx_clip_push(px + 12, cy, w[i] - 24 - 18, h); text_draw(t[i], tx, cy + h / 2 - text_line_height(24) / 2, 24, 700, tc, 0, 0, ALIGN_LEFT); gfx_clip_pop(); /* (inside its pill while it changes size) */
     float ax = rtl ? px + 26 - 2 : px + w[i] - 26 - 18 + 2, ay = cy + h / 2 - 9, rk = i == FL.which ? FL.a.v : 0;
@@ -1442,27 +1490,31 @@ static void filt_draw(Board *b, Row *r, int ri, float y, float rowA, int active)
 }
 /* the list under a pill: its choices, the one in use ticked; Up / Down, OK chooses, Back closes */
 static void filt_open(int which) {
+  int kind = filt_chip_kind(which);
   FL.which = which; FL.n = 0; FL.idx = 0; FL.top = 0; curOpt = 0;
-  if (which == 0) { static char tt[15][16]; int nt = sb_disc_types(tt, 15), k = 0; if (nt >= 2) snprintf(optType[k++], 16, "*"); /* (two types or more: All first) */
+  if (kind == FCH_TYPE) { static char tt[15][16]; int nt = sb_disc_types(tt, 15), k = 0; if (nt >= 2) snprintf(optType[k++], 16, "*"); /* (two types or more: All first) */
     for (int i = 0; i < nt; i++) snprintf(optType[k++], 16, "%s", tt[i]);
     for (int i = 0; i < k && i < 200; i++) { snprintf(FL.opt[i], sizeof FL.opt[i], "%s", type_txt(optType[i])); if (!strcmp(optType[i], FL.type)) curOpt = i; } FL.n = k; }
-  else if (which == 1) { static CatalogDef cs[64]; static char an[64][64]; int nc = disc_cats(cs, an, 64);
+  else if (kind == FCH_CAT) { static CatalogDef cs[64]; static char an[64][64]; int nc = disc_cats(cs, an, 64);
     for (int i = 0; i < nc && i < 200; i++) snprintf(FL.opt[i], sizeof FL.opt[i], "%s%s%s", cs[i].title, an[i][0] ? " · " : "", an[i]); FL.n = nc; curOpt = FL.cat < nc ? FL.cat : 0; }
-  else { int req, k = 0; static char g[199][48]; int ng = disc_genres(g, 199, &req); if (!req) snprintf(FL.opt[k++], sizeof FL.opt[k], "%s", T("All genres"));
+  else if (kind == FCH_GENRE) { int req, k = 0; static char g[199][48]; int ng = disc_genres(g, 199, &req); if (!req) snprintf(FL.opt[k++], sizeof FL.opt[k], "%s", T("All genres"));
     for (int i = 0; i < ng && k < 200; i++) { snprintf(FL.opt[k], sizeof FL.opt[k], "%s", g[i]); if (!strcmp(g[i], FL.genre)) curOpt = k; k++; } FL.n = k; }
+  else { int k = 0; snprintf(FL.opt[k++], sizeof FL.opt[k], "%s", T("All languages"));
+    for (int i = 0; i < disclang_count() && k < 200; i++) { snprintf(FL.opt[k], sizeof FL.opt[k], "%s", T(disclang_name(i))); if (!strcmp(disclang_code(i), FL.lang)) curOpt = k; k++; } FL.n = k; }
   FL.idx = curOpt; if (FL.idx > 3) FL.top = FL.idx - 3; FL.listW = 0; for (int i = 0; i < FL.n; i++) { { float tw = text_width(FL.opt[i], OPT_PX, 700, 0); FL.ow[i] = (tw < OPT_TW ? tw : OPT_TW) + 2 * OPT_PAD; } /* (as drawn: bold, a long name cut at OPT_TW) */ FL.ox[i] = FL.listW; FL.listW += FL.ow[i] + (i + 1 < FL.n ? 6 : 0); } tween_set(&FL.sx, 0); /* (the choices in one line, measured once) */
   FL.open = 1; tween_set(&FL.a, 0); tween_to(&FL.a, 1, 0.32f, EASE_CSS_EASEOUT); sound_focus(); /* its choices open out in the line, the pills after it move aside */
 }
 static void filt_close(void) { if (!FL.open) return; FL.open = 0; tween_to(&FL.a, 0, 0.26f, EASE_IN_OUT); } /* its choices go back into the pill, the pills after it close the gap */
 static void filt_apply(Board *b) { /* the listing asked again with the strip's choice; the focus stays on the strip, on the same pill */
-  int col = FL.which < 3 ? FL.which : 0; load_catalog_rows(b, 1, 0); b->rowIdx = 0; if (b->n && b->rows[0].filt) b->rows[0].col = col; b->featOn = 0; timer_start(&b->fade, 0.5f); for (int i = 0; i < b->n; i++) { slide_row(&b->rows[i]); tween_set(&b->rows[i].off, b->rows[i].off.to); }
+  int nch = filt_chips(), col = FL.which < nch ? FL.which : 0; load_catalog_rows(b, 1, 0); b->rowIdx = 0; if (b->n && b->rows[0].filt) b->rows[0].col = col; b->featOn = 0; timer_start(&b->fade, 0.5f); for (int i = 0; i < b->n; i++) { slide_row(&b->rows[i]); tween_set(&b->rows[i].off, b->rows[i].off.to); }
 }
 static void genre_default(void) { int req; char g[1][48]; FL.genre[0] = 0; if (disc_genres(g, 1, &req) > 0 && req) snprintf(FL.genre, sizeof FL.genre, "%s", g[0]); } /* (a genre the catalog needs: its first, as the official app) */
 static int filt_set(int i) { /* the choice i of the open pill taken (the official rules: a type resets its catalog and genre, a catalog its genre); 1 when it changed */
-  if (i < 0 || i >= FL.n) return 0; int ch = 0;
-  if (FL.which == 0) { if (i < 16 && strcmp(optType[i], FL.type)) { snprintf(FL.type, sizeof FL.type, "%s", optType[i]); FL.cat = 0; genre_default(); ch = 1; } }
-  else if (FL.which == 1) { if (i != FL.cat) { FL.cat = i; genre_default(); ch = 1; } }
-  else { int req; char g[1][48]; disc_genres(g, 1, &req); const char *v = !req && i == 0 ? "" : FL.opt[i]; if (strcmp(v, FL.genre)) { snprintf(FL.genre, sizeof FL.genre, "%s", v); ch = 1; } }
+  if (i < 0 || i >= FL.n) return 0; int ch = 0, kind = filt_chip_kind(FL.which);
+  if (kind == FCH_TYPE) { if (i < 16 && strcmp(optType[i], FL.type)) { snprintf(FL.type, sizeof FL.type, "%s", optType[i]); FL.cat = 0; genre_default(); if (!filt_has_lang()) FL.lang[0] = 0; ch = 1; } }
+  else if (kind == FCH_CAT) { if (i != FL.cat) { FL.cat = i; genre_default(); ch = 1; } }
+  else if (kind == FCH_GENRE) { int req; char g[1][48]; disc_genres(g, 1, &req); const char *v = !req && i == 0 ? "" : FL.opt[i]; if (strcmp(v, FL.genre)) { snprintf(FL.genre, sizeof FL.genre, "%s", v); ch = 1; } }
+  else { const char *v = i == 0 ? "" : disclang_code(i - 1); if (strcmp(v, FL.lang)) { snprintf(FL.lang, sizeof FL.lang, "%s", v); ch = 1; } }
   if (ch) curOpt = i; return ch;
 }
 static void filt_choose(Board *b) {
