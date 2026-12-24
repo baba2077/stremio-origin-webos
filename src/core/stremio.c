@@ -14,6 +14,7 @@
 #include "core/json.h"
 #include "core/i18n.h"
 #include "core/addons.h"
+#include "core/addonorder.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +54,8 @@ static void replace_in(char *s, size_t cap, const char *from, const char *to) {
 }
 
 /* ---- account ------------------------------------------------------------------------------ */
-int sb_init(void) { return 1; }
+static int adOrderApplied;
+int sb_init(void) { adOrderApplied = 0; return 1; }
 const char *sb_auth_key(void) { return store_get("authKey", NULL); }
 int sb_signed_in(void) { return sb_auth_key() != NULL; }
 /* the account's session ended elsewhere (a sign-out on the phone that signed this TV in, or any logout of the same
@@ -101,9 +103,33 @@ void sb_logout(void) {
   sb_forget_local();
 }
 static unsigned adGen; static int adGenOk; /* (see addon_gen) */
-void sb_forget_local(void) { profiles_account_leave(); /* (this account's profiles parked under its id, main in use: what follows is main's and the account's) */ if (scrobble_state() != TRAKT_OFF) scrobble_unlink(); tw_forget(); traktrows_forget(); store_remove("notifs"); /* (another account's new episodes and Trakt rows never show to the next one) */ /* (Trakt goes with the account: connected under it, never left for the next one) */ store_remove("authKey"); store_remove("user"); store_remove("addons"); store_remove("lib"); store_remove("streams"); store_flush(); lib_invalidate(); adGenOk = 0; }
+void sb_forget_local(void) { profiles_account_leave(); /* (this account's profiles parked under its id, main in use: what follows is main's and the account's) */ if (scrobble_state() != TRAKT_OFF) scrobble_unlink(); tw_forget(); traktrows_forget(); store_remove("notifs"); /* (another account's new episodes and Trakt rows never show to the next one) */ /* (Trakt goes with the account: connected under it, never left for the next one) */ store_remove("authKey"); store_remove("user"); store_remove("addons"); store_root_remove("addonOrder"); store_remove("lib"); store_remove("streams"); store_flush(); lib_invalidate(); adGenOk = 0; adOrderApplied = 0; }
 /* addons */
-cJSON *sb_addons(void) { cJSON *a = store_node("addons"); return cJSON_IsArray(a) ? a : NULL; }
+cJSON *sb_addons(void) {
+  cJSON *a = store_node("addons");
+  if (!cJSON_IsArray(a)) return NULL;
+  if (!adOrderApplied) {
+    adOrderApplied = 1;
+    const cJSON *ord = store_root_node("addonOrder");
+    if (cJSON_GetArraySize(a) > 0 && cJSON_IsArray(ord) && cJSON_GetArraySize(ord) > 0) {
+      cJSON *re = addonorder_apply(a, ord);
+      if (re) {
+        char *curS = cJSON_PrintUnformatted(a);
+        char *reS = cJSON_PrintUnformatted(re);
+        if (!curS || !reS || strcmp(curS, reS)) {
+          store_set_node("addons", re);
+          adGenOk = 0;
+          a = re;
+        } else {
+          cJSON_Delete(re);
+        }
+        free(curS);
+        free(reS);
+      }
+    }
+  }
+  return a;
+}
 /* a number for the addons as they are set up now (their addresses, which carry their configuration): the title
    pages kept in memory and on disk belong to one; set up again on any device, the old copies are not used (an addon
    that puts streams in its title pages would hand out the old configuration's, which it calls obsolete) */
@@ -117,6 +143,24 @@ static unsigned addon_gen(void) {
    family: core/store.c), carried to their other devices with their profile (core/profsync.c), never the account's
    addon list. Off, it gives that person no rows, metadata, streams or new episodes */
 void sb_addon_key(const cJSON *a, char *out, size_t cap) { const char *id = js_str(js_obj(a, "manifest"), "id", NULL); copy_str(out, cap, id && *id ? id : js_str(a, "transportUrl", "")); }
+int sb_addon_move(int from, int to) {
+  cJSON *a = sb_addons();
+  if (!a || !addonorder_move(a, from, to)) return 0;
+  store_set_node("addons", a);
+  store_root_set_node("addonOrder", addonorder_snapshot(a));
+  adOrderApplied = 1;
+  adGenOk = 0;
+  return 1;
+}
+int sb_addon_has_custom_order(void) {
+  const cJSON *ord = store_root_node("addonOrder");
+  return cJSON_IsArray(ord) && cJSON_GetArraySize(ord) > 0;
+}
+void sb_addon_reset_order(void) {
+  store_root_remove("addonOrder");
+  adOrderApplied = 1;
+  adGenOk = 0;
+}
 unsigned sb_addons_sig(void) { unsigned h = 2166136261u; cJSON *l = sb_addons(); const cJSON *a; if (l) cJSON_ArrayForEach(a, l) { if (!sb_addon_on(a)) continue; char k[300]; sb_addon_key(a, k, sizeof k); for (const char *p = k; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u; h = (h ^ 0x2c) * 16777619u; } return h; } /* the addons on now (the profile in use's), as one number */
 int sb_addon_on(const cJSON *a) { char k[300], sk[320]; sb_addon_key(a, k, sizeof k); snprintf(sk, sizeof sk, "adOn_%s", k); return strcmp(store_get(sk, "true"), "false") != 0; }
 typedef struct { void (*cb)(int, void *); void *ud; } ChBox;
@@ -129,13 +173,18 @@ static void on_addons(int st, const unsigned char *b, size_t n, void *ud) {
   int changed = 0; addAdded = addRemoved = 0;
   if (!got || !cJSON_GetArraySize(got)) { changed = -1; fprintf(stderr, "[addons] sync failed (%d%s)\n", st, j ? ", no addon list" : ""); } /* no answer: said so, never "up to date" */
   else {
-    char *next = cJSON_PrintUnformatted(got); cJSON *cur = sb_addons(); char *curs = cur ? cJSON_PrintUnformatted(cur) : NULL;
-    if (!curs || strcmp(curs, next)) {
-      const cJSON *a; cJSON_ArrayForEach(a, got) if (!cur || !has_addon(cur, js_str(a, "transportUrl", ""))) addAdded++;
-      if (cur) cJSON_ArrayForEach(a, cur) if (!has_addon(got, js_str(a, "transportUrl", ""))) addRemoved++;
-      store_set_node("addons", cJSON_Duplicate(got, 1)); store_flush(); changed = 1; adGenOk = 0; }
+    const cJSON *ord = store_root_node("addonOrder");
+    int hasOrd = cJSON_IsArray(ord) && cJSON_GetArraySize(ord) > 0;
+    cJSON *ordered = hasOrd ? addonorder_apply(got, ord) : cJSON_Duplicate(got, 1);
+    char *next = ordered ? cJSON_PrintUnformatted(ordered) : NULL; cJSON *cur = sb_addons(); char *curs = cur ? cJSON_PrintUnformatted(cur) : NULL;
+    if (ordered && next && (!curs || strcmp(curs, next))) {
+      const cJSON *a; cJSON_ArrayForEach(a, ordered) if (!cur || !has_addon(cur, js_str(a, "transportUrl", ""))) addAdded++;
+      if (cur) cJSON_ArrayForEach(a, cur) if (!has_addon(ordered, js_str(a, "transportUrl", ""))) addRemoved++;
+      store_set_node("addons", ordered); ordered = NULL;
+      if (hasOrd) store_root_set_node("addonOrder", addonorder_snapshot(sb_addons()));
+      adOrderApplied = 1; store_flush(); changed = 1; adGenOk = 0; }
     fprintf(stderr, "[addons] sync: %d on the account, %d added, %d removed%s\n", cJSON_GetArraySize(got), addAdded, addRemoved, changed ? "" : ", nothing changed");
-    free(next); free(curs);
+    cJSON_Delete(ordered); free(next); free(curs);
   }
   net_json_free(j); if (x->cb) x->cb(changed, x->ud); free(x);
 }
