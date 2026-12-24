@@ -10,6 +10,7 @@
 #include "screens/homeedit.h"
 #include "screens/pstudio.h"
 #include "screens/board.h"
+#include "screens/streams.h"
 #include "platform/plat.h"
 #include "core/prevspike.h"
 #include "core/scrobble.h"
@@ -103,7 +104,7 @@ static int lookList, openLookList; /* Appearance as the plain list (else two row
 #define NCAT 12
 #define MAXROWS 48
 static Setting profS[PROF_MAX + 2]; /* Profiles: each one (its editor), Add, Ask at start (screens/whos.c) */
-static Setting lookAcc, lookB[4], playBase[17], playS[13], audS[6], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[40], acctS[1], supS[10];
+static Setting lookAcc, lookB[4], playBase[17], playS[13], audS[6], lookS[10], langS[44], langOpt, keyS[4], traktS[6], addonS[MAXROWS], acctS[1], supS[10];
 static Cat cats[NCAT]; static int ncat;
 static int cat_of(const Setting *opts) { for (int i = 0; i < ncat; i++) if (cats[i].opts == opts) return i; return -1; } /* a page by its rows (its place moves as pages come and go) */ /* (Keys leaves when this build carries every key) */
 
@@ -137,22 +138,57 @@ static struct {
 } S;
 static void set_s(Setting *s, const char *k, const char *lb, const char *ds, const Opt *o, int n, const char *d) { memset(s, 0, sizeof *s); snprintf(s->k, sizeof s->k, "%s", k); snprintf(s->lb, sizeof s->lb, "%s", lb); snprintf(s->ds, sizeof s->ds, "%s", ds ? ds : ""); s->opts = o; s->nopts = n; s->d = d; }
 static void set_act(Setting *s, const char *k, const char *lb, const char *ds) { set_s(s, k, lb, ds, NULL, 0, ""); s->action = 1; }
-/* a switch per addon: on or off for the profile in use (core/stremio.c sb_addon_on) */
+static int adReord, adGrab;          /* Settings > Addons: reordering mode and whether an addon is picked up */
+static int addonRowIdx[MAXROWS];     /* parallel to addonS[]: exact index in sb_addons(), or -1 for action rows */
+static unsigned hash_s(const char *s, unsigned h);
+/* a switch per addon: on or off for the profile in use (core/stremio.c sb_addon_on), or reorder rows in reorder mode */
 static int addon_opts(void) {
-  int n = 0; cJSON *l = sb_addons(); const cJSON *a;
-  set_act(&addonS[n++], "__sync", "Sync addons now", "Fetch your addon list from your account");
-  if (l) cJSON_ArrayForEach(a, l) { const cJSON *m = js_obj(a, "manifest"); const char *nm = js_str(m, "name", ""); if (!*nm || n >= 40) continue;
+  int n = 0, named = 0; cJSON *l = sb_addons(); const cJSON *a;
+  for (int i = 0; i < MAXROWS; i++) addonRowIdx[i] = -1;
+  if (l) cJSON_ArrayForEach(a, l) { if (js_str(js_obj(a, "manifest"), "name", "")[0]) named++; }
+  if (adReord) {
+    set_act(&addonS[n], "__adReordDone", "Done reordering", ""); addonRowIdx[n++] = -1;
+    int ai = 0;
+    if (l) cJSON_ArrayForEach(a, l) {
+      const cJSON *m = js_obj(a, "manifest"); const char *nm = js_str(m, "name", "");
+      if (!*nm || n >= MAXROWS) { ai++; continue; }
+      char key[160], ak[150]; sb_addon_key(a, ak, sizeof ak); const char *tu = js_str(a, "transportUrl", "");
+      const char *idKey = tu[0] ? tu : ak; int occ = 0, pi = 0; const cJSON *prev;
+      cJSON_ArrayForEach(prev, l) { if (pi++ >= ai) break; char pak[150]; sb_addon_key(prev, pak, sizeof pak); const char *ptu = js_str(prev, "transportUrl", ""); if (!strcmp(ptu[0] ? ptu : pak, idKey)) occ++; }
+      snprintf(key, sizeof key, "__adOrd_%08x_%d", hash_s(idKey, 7), occ);
+      Setting *s = &addonS[n]; set_act(s, key, nm, ""); s->raw = 1; addonRowIdx[n++] = ai++; }
+    return n;
+  }
+  set_act(&addonS[n], "__sync", "Sync addons now", "Fetch your addon list from your account"); addonRowIdx[n++] = -1;
+  if (named >= 2) { set_act(&addonS[n], "__adReorder", "Reorder addons", "Change the order addons appear in streams and catalogs"); addonRowIdx[n++] = -1; }
+  if (sb_addon_has_custom_order()) { set_act(&addonS[n], "__adResetOrder", "Reset addon order", "Restore the order from your Stremio account"); addonRowIdx[n++] = -1; }
+  int ai = 0;
+  if (l) cJSON_ArrayForEach(a, l) { const cJSON *m = js_obj(a, "manifest"); const char *nm = js_str(m, "name", ""); if (!*nm || n >= MAXROWS) { ai++; continue; }
     char key[160], ak[150]; sb_addon_key(a, ak, sizeof ak); snprintf(key, sizeof key, "adOn_%s", ak);
-    Setting *s = &addonS[n++]; set_s(s, key, nm, "", OO, 2, "true"); s->raw = 1;
+    Setting *s = &addonS[n++]; set_s(s, key, nm, "", OO, 2, "true"); s->raw = 1; addonRowIdx[n - 1] = ai++;
     char ds[200] = ""; const char *ver = js_str(m, "version", ""); if (*ver) snprintf(ds, sizeof ds, "v%s", ver);
     const cJSON *ts = js_arr(m, "types"); const cJSON *t; int first = 1; cJSON_ArrayForEach(t, ts) { if (!cJSON_IsString(t)) continue; const char *x = t->valuestring; char cap[32]; snprintf(cap, sizeof cap, "%s", x); if (cap[0] >= 'a' && cap[0] <= 'z') cap[0] -= 32;
       const char *lb = !strcmp(x, "movie") ? T("Movies") : !strcmp(x, "series") ? T("Series") : T(cap);
       size_t L = strlen(ds); snprintf(ds + L, sizeof ds - L, "%s%s", first ? (L ? "   " : "") : " · ", lb); first = 0; }
     if (js_bool(js_obj(m, "behaviorHints"), "adult", 0)) { size_t L = strlen(ds); snprintf(ds + L, sizeof ds - L, "%s%s", L ? "   " : "", T("Adult content")); } /* the manifest's own warning */
     if (sb_addon_on(a)) snprintf(s->ds, sizeof s->ds, "%s", ds);
-    else if (profiles_on() && profiles_count() > 1 && profiles_get(profiles_active()) && profiles_get(profiles_active())->name[0]) { char nm[64]; profiles_short(profiles_get(profiles_active())->name, nm, sizeof nm); snprintf(s->ds, sizeof s->ds, "%s", T1("Off for {name} only", "name", nm)); } /* (off for this person: their other profiles keep it) */
+    else if (profiles_on() && profiles_count() > 1 && profiles_get(profiles_active()) && profiles_get(profiles_active())->name[0]) { char nm2[64]; profiles_short(profiles_get(profiles_active())->name, nm2, sizeof nm2); snprintf(s->ds, sizeof s->ds, "%s", T1("Off for {name} only", "name", nm2)); } /* (off for this person: their other profiles keep it) */
     else snprintf(s->ds, sizeof s->ds, "%s", T("Off on this TV only")); } /* (one profile: it stays this TV's choice) */
   return n;
+}
+static void addon_reorder_exit(int focusReorder) {
+  adReord = 0; adGrab = 0;
+  int ac = cat_of(addonS);
+  if (ac >= 0) {
+    cats[ac].n = addon_opts();
+    if (S.cat == ac) {
+      int rIdx = -1;
+      if (focusReorder) for (int i = 0; i < cats[ac].n; i++) if (!strcmp(addonS[i].k, "__adReorder")) { rIdx = i; break; }
+      if (rIdx >= 0) S.idx = rIdx;
+      else if (S.idx >= cats[ac].n) S.idx = cats[ac].n > 0 ? cats[ac].n - 1 : 0;
+    }
+  }
+  S.dirty = 1;
 }
 /* the user's own keys, added from the phone: TMDB (titles and descriptions in the app's language, its reviews) and
    Trakt (ratings, their spread, people's comments); Language points here */
@@ -349,9 +385,10 @@ static const char *val_text(const Setting *o, char *buf, size_t cap) {
   return o->nopts ? T(o->opts[0].lb) : "";
 }
 /* a new category's settings come in from the side the focus moved to */
-static void show_cat(int i, int dir) { S.shown = i; S.optsAt = app_now(); S.optsDir = dir; S.dirty = 1; S.raShown = -1; }
+static void show_cat(int i, int dir) { if (adReord && (i < 0 || i >= ncat || cats[i].opts != addonS)) addon_reorder_exit(0); S.shown = i; S.optsAt = app_now(); S.optsDir = dir; S.dirty = 1; S.raShown = -1; }
 static struct { int on, cat, idx; } resumeAt; /* Edit Home opened from here: back on its row when it closes */
 static void enter(const void *p) { (void)p;
+  adReord = 0; adGrab = 0;
   const char *email = sb_user_email(); char prem[96] = ""; /* (a Premium account says until when; any other, nothing) */
   cJSON *u = store_node("user"); const char *pe = js_str(u, "premium_expire", NULL);
   if (pe && strncmp(pe, "000", 3)) { struct tm tm; memset(&tm, 0, sizeof tm); if (sscanf(pe, "%d-%d-%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday) == 3) { tm.tm_year -= 1900; tm.tm_mon--; time_t t = timegm(&tm); if (t > time(NULL)) { char d[64]; strftime(d, sizeof d, "%a %b %d %Y", &tm); snprintf(prem, sizeof prem, "%s", T1("Premium until {d}", "d", d)); } } }
@@ -375,7 +412,9 @@ static void on_sync_addons(int changed, void *ud) { (void)ud; /* what happened, 
   else if (ad) toast(T1("Addons updated: {a} added", "a", na), 2600, NULL);
   else if (rm) toast(T1("Addons updated: {r} removed", "r", nr), 2600, NULL);
   else toast(T("Addons updated"), 2200, NULL); /* the same addons, their order or settings changed */
-  if (changed > 0) board_invalidate(); int ac = cat_of(addonS); if (ac >= 0) { cats[ac].n = addon_opts(); if (S.cat == ac && S.idx >= cats[ac].n) S.idx = cats[ac].n - 1; } S.dirty = 1; }
+  if (changed > 0) { streams_invalidate(); board_invalidate(); }
+  if (adReord) adGrab = 0;
+  int ac = cat_of(addonS); if (ac >= 0) { cats[ac].n = addon_opts(); if (S.cat == ac && S.idx >= cats[ac].n) S.idx = cats[ac].n > 0 ? cats[ac].n - 1 : 0; } S.dirty = 1; }
 static void on_sync_lib(int changed, void *ud) { (void)ud; if (changed) board_invalidate(); }
 static void sync_now(void) { toast(T("Syncing…"), 1500, NULL); sb_pull_library(on_sync_lib, NULL); sb_sync_addons(on_sync_addons, NULL); }
 /* the best stream: switched on only once the line is measured (once, kept); the row says why meanwhile */
@@ -418,7 +457,7 @@ static void set_val(Setting *o, const char *v, int dir) {
   if (!strcmp(o->k, "playFromHome")) board_invalidate(); /* (Home's buttons come and go with it) */
   if (!strcmp(o->k, "bgTrailer") || !strcmp(o->k, "seekPreviews") || !strcmp(o->k, "uiSound")) play_layout(); /* its volume row comes and goes with it, right under it */
   if (!strcmp(o->k, "traktRows") || !strcmp(o->k, "traktMarks") || !strcmp(o->k, "traktCw")) board_invalidate(); /* Trakt's rows come and go on Home */
-  if (!strncmp(o->k, "adOn_", 5)) { extern void board_addons_changed(void); board_addons_changed(); int ac = cat_of(addonS); if (ac >= 0) cats[ac].n = addon_opts(); return; } /* an addon on/off here: rows, metadata and streams follow */
+  if (!strncmp(o->k, "adOn_", 5)) { extern void board_addons_changed(void); streams_invalidate(); board_addons_changed(); int ac = cat_of(addonS); if (ac >= 0) cats[ac].n = addon_opts(); return; } /* an addon on/off here: rows, metadata and streams follow */
   if (!strcmp(o->k, "bingeWatch")) store_set("enableNextVideo", v);
   if (!strcmp(o->k, "p2pTcpOnly")) p2p_connections_changed();
   if (!strcmp(o->k, "accent")) accent_apply();
@@ -444,6 +483,8 @@ static float right_w(const Setting *o, int focused) { /* what sits right of the 
   if (ab_busy(o)) return 24 + 300; /* the live speed and its ring */
   if (is_switch(o) && !o->action && !o->info) return 24 + 64;
   if (!strcmp(o->k, "__homeEdit") && !home_rows_only()) return 24 + yh_w(); /* Press [yellow] on Home, at its far end (not on a rows-only face: its remotes often have no colour keys) */
+  if (!strncmp(o->k, "__adOrd_", 8)) return (adGrab && focused) ? 24 + 190 : 24 + 90;
+  if (!strcmp(o->k, "__adReorder") || !strcmp(o->k, "__adResetOrder") || !strcmp(o->k, "__adReordDone")) return 24 + 36;
   if (o->action || o->info) return 0;
   char vb[128]; const char *vt = val_text(o, vb, sizeof vb);
   (void)focused; float dw = o->nopts >= 2 ? (o->nopts <= 7 ? (o->nopts - 1) * 11 + 16 : 96) : 0; /* (the dots under the value: as wide as they need) */
@@ -452,17 +493,17 @@ static float right_w(const Setting *o, int focused) { /* what sits right of the 
 #define DS_PX 26     /* a setting's description: 26 px on 34 px lines, at most 3 lines */
 #define DS_LH 34.0f
 /* the words under a row: only About's rows and the best stream's (its connection measured) keep them */
-static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
+static int keep_ds(const Setting *o) { return (o >= supS && o < supS + sizeof supS / sizeof *supS) || !strcmp(o->k, "autoBest") || !strcmp(o->k, "__tserver") || !strcmp(o->k, "__homeEdit") || !strcmp(o->k, "__pstudio") || !strcmp(o->k, "__adReorder") || !strcmp(o->k, "__adResetOrder") || (!strncmp(o->k, "adOn_", 5) && !strcmp(store_get(o->k, "true"), "false")); } /* (Home Studio: its one line under it; an addon switched off: whose it is off for) */
 static int ds_lines(const Setting *o) { if (!o->ds[0] || !keep_ds(o)) return 0; int n = text_wrap_count(o->raw ? o->ds : T(o->ds), CLW - 48 - right_w(o, 0), 3, DS_PX, 400, 0); return n < 1 ? 1 : n; }
 static unsigned hash_s(const char *s, unsigned h) { while (*s) h = h * 31 + (unsigned char)*s++; return h; }
 /* what a row draws beside its words, measured once: again when the layout is redone, its value or the language
    changes (a value set from elsewhere is caught by the comparison) */
-typedef struct { const Setting *o; unsigned lay, lg; int busy, nl; char v[256], vt[128]; float rw[2], aw, bw, vw; } RowC;
+typedef struct { const Setting *o; unsigned lay, lg; int busy, grab, nl; char v[256], vt[128]; float rw[2], aw, bw, vw; } RowC;
 static RowC rowC[MAXROWS]; static unsigned layVer;
 static const RowC *row_c(const Setting *o, int i) {
   RowC *c = &rowC[i]; const char *cur = cur_val(o); int busy = ab_busy(o);
-  if (c->o == o && c->lay == layVer && c->lg == i18n_gen() && c->busy == busy && !strcmp(c->v, cur ? cur : "")) return c;
-  c->o = o; c->lay = layVer; c->lg = i18n_gen(); c->busy = busy; snprintf(c->v, sizeof c->v, "%s", cur ? cur : "");
+  if (c->o == o && c->lay == layVer && c->lg == i18n_gen() && c->busy == busy && c->grab == adGrab && !strcmp(c->v, cur ? cur : "")) return c;
+  c->o = o; c->lay = layVer; c->lg = i18n_gen(); c->busy = busy; c->grab = adGrab; snprintf(c->v, sizeof c->v, "%s", cur ? cur : "");
   c->rw[0] = right_w(o, 0); c->rw[1] = right_w(o, 1); c->nl = ds_lines(o);
   char vb[128]; snprintf(c->vt, sizeof c->vt, "%s", val_text(o, vb, sizeof vb));
   c->aw = text_width(" \xe2\x80\xba", 26, 600, 0); c->bw = text_width("\xe2\x80\xb9 ", 26, 600, 0); c->vw = text_width(c->vt, 26, font_wt(o, cur_val(o), 600), 0);
@@ -564,6 +605,36 @@ static int key(int k) {
   if (cats[S.cat].go) { if (k == K_OK) go_open(cats[S.cat].go); else if (k == K_BACK || k == (app_rtl() ? K_RIGHT : K_LEFT)) S.zone = 0; else nudge_start(&S.nudge, k); return 1; } /* (its page has no rows: OK opens it, from wherever the focus is) */
   Cat *cat = &cats[S.cat]; Setting *op = S.idx < cat->n ? &cat->opts[S.idx] : NULL;
   if (best_speed_busy()) { if (k == K_BACK) { best_speed_cancel(); toast(T("Speed test stopped"), 1800, NULL); } else nudge_start(&S.nudge, k); return 1; } /* the test: held on its row, in view, till it lands; Back stops it */
+  if (cat->opts == addonS && adReord) {
+    if (adGrab) {
+      if (k == K_UP) {
+        if (S.idx > 1 && S.idx < MAXROWS && addonRowIdx[S.idx] >= 0 && addonRowIdx[S.idx - 1] >= 0) {
+          extern void board_addons_changed(void);
+          if (sb_addon_move(addonRowIdx[S.idx], addonRowIdx[S.idx - 1])) {
+            streams_invalidate(); board_addons_changed(); S.idx--; cat->n = addon_opts(); S.dirty = 1; sound_focus();
+          } else nudge_start(&S.nudge, k);
+        } else nudge_start(&S.nudge, k);
+      } else if (k == K_DOWN) {
+        if (S.idx + 1 < cat->n && S.idx + 1 < MAXROWS && addonRowIdx[S.idx] >= 0 && addonRowIdx[S.idx + 1] >= 0) {
+          extern void board_addons_changed(void);
+          if (sb_addon_move(addonRowIdx[S.idx], addonRowIdx[S.idx + 1])) {
+            streams_invalidate(); board_addons_changed(); S.idx++; cat->n = addon_opts(); S.dirty = 1; sound_focus();
+          } else nudge_start(&S.nudge, k);
+        } else nudge_start(&S.nudge, k);
+      } else if (k == K_OK) { adGrab = 0; sound_play(SND_TOGGLE); orbs_pulse(ORB_DONE, 0.4f); }
+      else if (k == K_BACK) { adGrab = 0; sound_play(SND_TAB); }
+      else nudge_start(&S.nudge, k);
+      return 1;
+    }
+    if (k == K_DOWN) { if (S.idx + 1 < cat->n) S.idx++; else nudge_start(&S.nudge, k); }
+    else if (k == K_UP) { if (S.idx > 0) S.idx--; else nudge_start(&S.nudge, k); }
+    else if (k == K_OK) {
+      if (op && !strcmp(op->k, "__adReordDone")) { addon_reorder_exit(1); sound_play(SND_TAB); }
+      else if (S.idx < MAXROWS && addonRowIdx[S.idx] >= 0) { adGrab = 1; sound_play(SND_HOLD); }
+    } else if (k == K_LEFT || k == K_BACK) { addon_reorder_exit(1); sound_play(SND_TAB); }
+    else if (k == K_RIGHT) nudge_start(&S.nudge, k);
+    return 1;
+  }
   if (wnBtn) { if (cat->opts != supS) wnBtn = 0;
     else { if (k == K_OK) welcome_show_whatsnew(); else if (k == K_DOWN) wnBtn = 0; else if (k == K_LEFT || k == K_BACK) { wnBtn = 0; S.zone = 0; } else nudge_start(&S.nudge, k); return 1; } }
   if (k == K_UP && S.idx == 0 && cat->opts == supS) { wnBtn = 1; return 1; } /* up from About's first row: What's new */
@@ -605,6 +676,8 @@ static int key(int k) {
       if (!strcmp(op->k, "__pstudio")) { pstudio_open(PSTUDIO_SUBS); return 1; } /* over Settings, on this page's stop; closing: this row again */
       if (!strcmp(op->k, "__homeEdit")) { resumeAt.on = 1; resumeAt.cat = S.cat; resumeAt.idx = S.idx; homeedit_open_home(); return 1; }
       if (!strcmp(op->k, "__traktUnlink")) { scrobble_unlink(); board_invalidate(); trakt_relayout(); toast(T("Trakt is disconnected"), 2000, NULL); return 1; }
+      if (!strcmp(op->k, "__adReorder")) { adReord = 1; adGrab = 0; cat->n = addon_opts(); S.idx = cat->n > 1 ? 1 : 0; S.dirty = 1; sound_play(SND_TAB); return 1; }
+      if (!strcmp(op->k, "__adResetOrder")) { extern void board_addons_changed(void); sb_addon_reset_order(); streams_invalidate(); board_addons_changed(); cat->n = addon_opts(); if (S.idx >= cat->n) S.idx = cat->n > 0 ? cat->n - 1 : 0; S.dirty = 1; toast(T("Restoring addon order…"), 1800, NULL); sb_sync_addons(on_sync_addons, NULL); return 1; }
       if (!strcmp(op->k, "__sync")) sync_now(); else if (!strcmp(op->k, "__logs")) logcard_show(); else if (!strcmp(op->k, "__guide")) welcome_show_guide();
       else if (!strcmp(op->k, "__support")) { if (welcome_github_url()[0]) { supWant = !supWant; tween_to(&supK, (float)supWant, 0.5f, EASE_IN_OUT); orbs_pulse(supWant ? ORB_RIGHT : ORB_LEFT, 0.6f); } } /* the other code, turned over */ else if (!strcmp(op->k, "__upd")) update_install(); else if (!strcmp(op->k, "__check")) { if (update_state() != UPD_CHECKING) toast(T("Checking for updates…"), 1500, NULL); update_check(1); } else if (!strcmp(op->k, "__discord")) discord_card(); else if (!strcmp(op->k, "__logout")) logout(); return 1; } /* (only Log out signs out: a row with no action of its own does nothing) */
     if (is_switch(op)) { set_val(op, !strcmp(cur_val(op), "true") ? "false" : "true", 0); return 1; } /* a switch: OK flips it */
@@ -628,7 +701,7 @@ static void tick(float dt) {
   hl_tick(&S.hc, dt); hl_tick(&S.ho, dt); hl_tick(&S.hp, dt);
   { int inZ = S.zone == 1 && S.cat == S.shown; for (int i = 0; i < S.optN; i++) { tween_tick(&S.ra[i].swK, dt); tween_tick(&S.ra[i].swC, dt); tween_tick(&S.ra[i].dy, dt); tween_to(&S.ra[i].fk, inZ && i == S.idx ? 1 : 0, 0.18f, EASE_CSS_EASE); tween_tick(&S.ra[i].fk, dt); } }
   for (int i = 0; i < ncat && i < 32; i++) { tween_to(&catFk[i], S.zone == 0 && i == S.cat ? 1 : 0, 0.18f, EASE_CSS_EASE); tween_to(&catCk[i], S.zone != 0 && i == S.cat ? 1 : 0, 0.18f, EASE_CSS_EASE); tween_tick(&catFk[i], dt); tween_tick(&catCk[i], dt); } /* (the categories' colours too) */
-  { int kz = S.zone + (best_speed_busy() ? 10 : 0); if (kz != S.keysZone) { S.keysZone = kz; S.keysAt = app_now(); } } /* each new set of key hints fades in */
+  { int kz = S.zone + (best_speed_busy() ? 10 : 0) + (adReord ? (adGrab ? 40 : 20) : 0); if (kz != S.keysZone) { S.keysZone = kz; S.keysAt = app_now(); } } /* each new set of key hints fades in */
   /* the categories scroll only as far as the focus needs; the panel keeps the focused row clear of its bottom edge */
   float cb = S.catY[S.cat] + 64, cy = cb > COLH - 60 ? cb - COLH + 60 : 0; tween_to(&S.catsY, -cy, 0.22f, EASE_CSS_EASE);
   hl_to(&S.hc, S.catY[S.cat], 64, 1, S.zone == 0 ? (cats[S.cat].out ? RGB(0xc7, 0x5a, 0x5a) : ACC) : WHITE_A(24)); /* the section you are in: a light glass mark, not a dark one */
@@ -977,8 +1050,8 @@ void settings_dev_open(const char *spec) { /* (development: SB_OPEN="settings:<p
   for (int i = 0; i < ncat; i++) if (!strcmp(cats[i].lb, b)) { S.cat = i; S.zone = cats[i].out || cats[i].go ? 0 : 1; S.idx = 0; show_cat(i, 1); return; } }
 void settings_open_look_list(void) { openLookList = 1; app_go(SCR_SET, NULL, 1); }
 void settings_open_about(void) { for (int i = 0; i < ncat; i++) if (cats[i].opts == supS) { int c = S.cat; S.cat = i; S.zone = 1; S.idx = 0; show_cat(i, i >= c ? 1 : -1); return; } }
-static void cat_focus(int i, int b) { (void)b; int w = topNav.active; topNav.active = 0; if (S.cat != i) { int c = S.cat; S.cat = i; S.idx = 0; show_cat(i, i > c ? 1 : -1); w = 1; } if (w || S.zone != 0) S.zone = 0; }
-static void opt_focus(int i, int b) { (void)b; int w = topNav.active; topNav.active = 0; if (S.cat != S.shown) return; if (w || S.zone != 1 || S.idx != i) { S.zone = 1; S.idx = i; } }
+static void cat_focus(int i, int b) { (void)b; if (adGrab) adGrab = 0; int w = topNav.active; topNav.active = 0; if (S.cat != i) { int c = S.cat; S.cat = i; S.idx = 0; show_cat(i, i > c ? 1 : -1); w = 1; } if (w || S.zone != 0) S.zone = 0; }
+static void opt_focus(int i, int b) { (void)b; if (adGrab) return; int w = topNav.active; topNav.active = 0; if (S.cat != S.shown) return; if (w || S.zone != 1 || S.idx != i) { S.zone = 1; S.idx = i; } }
 static void pick_focus(int i, int b) { (void)b; if (S.pick != i) S.pick = i; }
 static void pick_outside(int a, int b) { (void)a; (void)b; close_pick(); }
 /* text centred on a CSS line box of height L */
@@ -1041,14 +1114,23 @@ static void draw_row(const Setting *o, int i, float x, float y, float h, int f, 
     if (fk < 0.999f) pv_draw(pv_kind(o), sx, sy, PVR_W, PVR_H, 1, 0); if (fk > 0.001f) pv_draw(pv_kind(o), sx, sy, PVR_W, PVR_H, fk, 1); gfx_opacity_pop();
     R += rtl ? PVR_W + 24 : -(PVR_W + 24); }
   const RowC *rc = i < MAXROWS ? row_c(o, i) : NULL; if (!rc) return;
+  int adOrd = !strncmp(o->k, "__adOrd_", 8), dim = adOrd && adGrab && !f;
+  if (dim) gfx_opacity_push(0.62f);
   int busy = rc->busy, sw = is_switch(o) && !busy; float rw = rc->rw[f ? 1 : 0], tw = CLW - 48 - rw;
   uint32_t lc = col_mix(o->action ? ACC3 : WHITE_A(255), ACC_FG, fk), dc = col_mix(WHITE_A(199), col_alpha(ACC_FG, 0.85f), fk);
-  int trk = !strcmp(o->k, "__traktUnlink") || !strcmp(o->k, "__discord") || !strncmp(o->k, "__lang:", 7);
+  int trk = !strcmp(o->k, "__traktUnlink") || !strcmp(o->k, "__discord") || !strncmp(o->k, "__lang:", 7) || adOrd;
   if (!strncmp(o->k, "__lang:", 7) && !strcmp(o->k + 7, store_get("uiLang", "auto"))) icon_draw("check", rtl ? R : R - 28, y + h / 2 - 14, 28, col_mix(ACC3, ACC_FG, fk)); /* (the language in use) */ if (trk) lc = col_mix(WHITE_A(255), ACC_FG, fk); /* Trakt's rows read like any setting (not the action colour); its mark says whose they are */
+  if (!strcmp(o->k, "__adReorder")) icon_draw("st_grip", rtl ? R : R - 26, y + h / 2 - 13, 26, col_mix(ACC3, ACC_FG, fk));
+  if (!strcmp(o->k, "__adResetOrder")) icon_draw("restart", rtl ? R : R - 26, y + h / 2 - 13, 26, col_mix(ACC3, ACC_FG, fk));
+  if (!strcmp(o->k, "__adReordDone")) icon_draw("check", rtl ? R : R - 28, y + h / 2 - 14, 28, col_mix(ACC3, ACC_FG, fk));
+  if (adOrd && adGrab && f) gfx_ring(x + nx, y, CLW, h, 16, 2.5f, WHITE_A(225));
   if (!strcmp(o->k, "__homeEdit") && !home_rows_only()) yh_draw(R, y + h / 2, dc, rtl);
   if (o->off) { lc = col_mix(WHITE_A(110), WHITE_A(235), fk); dc = col_mix(WHITE_A(96), WHITE_A(200), fk); }
   if (o->danger) { lc = col_mix(RGB(0xef, 0x8f, 0x8a), WHITE_A(255), fk); gfx_rect(x + 24, y - ROWGAP / 2.0f - 9, CLW - 48, 1, WHITE_A(40)); /* (a line above it, as over Log out) */
     icon_draw("set_out", rtl ? L - 30 : L, y + h / 2 - 15, 30, lc); L += rtl ? -46 : 46; tw -= 46; } /* greyed: dim, but plain to read when focused (on a neutral highlight) */
+  if (adOrd) { char rk[12]; snprintf(rk, sizeof rk, "%d", i);
+    line(rk, L, y + 16, 34, 24, 700, col_mix(WHITE_A(130), col_alpha(ACC_FG, 0.85f), fk), 0, 40, al);
+    L += rtl ? -46 : 46; tw -= 46; }
   /* the words: changed ones fade in where they stand */
   float tk = since(r->txAt) < 0.3f ? ease_apply(EASE_SNAP, since(r->txAt) / 0.3f) : 1; if (tk < 1) { gfx_opacity_push(tk); gfx_offset_push(0, 5 * (1 - tk)); }
   if (o->sub) { /* joined to the row above: a thin line down from it that turns in towards the words */
@@ -1061,7 +1143,26 @@ static void draw_row(const Setting *o, int i, float x, float y, float h, int f, 
   line(o->raw ? o->lb : T(o->lb), L, y + 16, 34, o->sub ? 26 : 28, 600, lc, -0.2f, tw, al);
   if (o->ds[0] && keep_ds(o)) { text_draw_wrapped(o->raw ? o->ds : T(o->ds), L, y + 16 + 34 + 4 + (DS_LH - text_line_height(DS_PX)) / 2, tw, 3, DS_PX, 400, dc, 0, al, DS_LH); }
   if (tk < 1) { gfx_offset_pop(); gfx_opacity_pop(); }
-  if (busy) { /* testing: the speed so far, large, counting as it comes, and a ring filling over the ~7.6 s with a bright head */
+  if (adOrd) {
+    float cy = y + h / 2;
+    if (adGrab && f) {
+      int canUp = S.idx > 1, canDn = S.idx + 1 < S.optN;
+      uint32_t cu = canUp ? ACC_FG : col_alpha(ACC_FG, 0.3f), cd = canDn ? ACC_FG : col_alpha(ACC_FG, 0.3f);
+      if (rtl) {
+        icon_draw("k_up", R, cy - 11, 22, cu);
+        icon_draw("k_down", R + 28, cy - 11, 22, cd);
+        line(T("Moving"), R + 62, cy - 17, 34, 22, 600, ACC_FG, 0, 0, ALIGN_LEFT);
+      } else {
+        icon_draw("k_down", R - 22, cy - 11, 22, cd);
+        icon_draw("k_up", R - 50, cy - 11, 22, cu);
+        line(T("Moving"), R - 62, cy - 17, 34, 22, 600, ACC_FG, 0, 0, ALIGN_RIGHT);
+      }
+    } else {
+      icon_draw("st_grip", rtl ? R : R - 26, cy - 13, 26, col_mix(WHITE_A(140), ACC_FG, fk));
+      cJSON *ad = (i < MAXROWS && addonRowIdx[i] >= 0 && sb_addons()) ? cJSON_GetArrayItem(sb_addons(), addonRowIdx[i]) : NULL;
+      if (ad && !sb_addon_on(ad)) line(T("Off"), rtl ? R + 40 : R - 40, cy - 17, 34, 22, 500, col_mix(WHITE_A(130), col_alpha(ACC_FG, 0.8f), fk), 0, 0, ar);
+    }
+  } else if (busy) { /* testing: the speed so far, large, counting as it comes, and a ring filling over the ~7.6 s with a bright head */
     static float shown; float live = (float)best_speed_live(), k = clampf((float)best_speed_since() / 7.6f, 0, 1); if (live <= 0) shown = 0; else shown += (live - shown) * fminf(1, app_dt() * 5);
     uint32_t ac = f ? ACC_FG : ACC3, dim = f ? col_alpha(ACC_FG, 0.25f) : WHITE_A(36); float r = 22, cx = rtl ? R + r : R - r, cy = y + h / 2;
     for (int d = 0; d < 48; d++) { float an = -1.5708f + d * 6.2832f / 48; gfx_circle(cx + cosf(an) * r, cy + sinf(an) * r, 2.2f, dim); } /* the track */
@@ -1095,6 +1196,7 @@ static void draw_row(const Setting *o, int i, float x, float y, float h, int f, 
       if (hn) { float used = text_width(o->raw ? o->lb : T(o->lb), 28, 600, -0.2f), room = CLW - 48 - rw - used - 32, hx = rtl ? vx + vw + 22 : vx - vw - 22;
       if (room > 120) { if (va < 1) gfx_opacity_push(va); line(hn, hx, vy, 34, 22, 500, col_mix(WHITE_A(150), col_alpha(ACC_FG, 0.8f), fk), 0, room, ar); if (va < 1) gfx_opacity_pop(); } } } /* (it comes and goes with the value) */
     }
+  if (dim) gfx_opacity_pop();
 }
 static void draw(void) {
   int rtl = app_rtl(), al = rtl ? ALIGN_RIGHT : ALIGN_LEFT; double now = app_now();
@@ -1175,6 +1277,12 @@ static void draw(void) {
   { struct { int k, k2; const char *l; } ks[3]; int n = 0; /* the remote's keys, as everywhere */
     if (S.zone == 0) { ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = cats[S.cat].out ? T("Log out") : cats[S.cat].opts == traktS && trakt_st() != TRAKT_LINKED ? T("Connect Trakt") : T("Open"); /* (on Log out, OK signs out; on Trakt not connected, it shows the code) */ ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Leave settings"); }
     else if (S.zone == 1 && best_speed_busy()) { ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Stop the test"); }
+    else if (S.zone == 1 && adReord && adGrab) { ks[n].k = K_UP; ks[n].k2 = K_DOWN; ks[n++].l = T("Move"); ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = T("Place"); ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Drop"); }
+    else if (S.zone == 1 && adReord) {
+      if (S.idx < cats[S.cat].n && !strcmp(cats[S.cat].opts[S.idx].k, "__adReordDone")) { ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = T("Done"); ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Back"); }
+      else { ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = T("Pick up"); ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Done"); }
+    }
+    else if (S.zone == 1 && S.idx < cats[S.cat].n && cats[S.cat].opts == addonS && cats[S.cat].opts[S.idx].action) { ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = T("Select"); ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Go to the categories"); }
     else if (S.zone == 1 && S.idx < cats[S.cat].n && is_pcard(&cats[S.cat].opts[S.idx])) { ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = T("Open"); ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Go to the categories"); } /* (a profile's card: OK opens its page) */
     else if (S.zone == 1 && S.idx < cats[S.cat].n && (!strcmp(cats[S.cat].opts[S.idx].k, "__homeEdit") || !strcmp(cats[S.cat].opts[S.idx].k, "__lookList"))) { ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = T("Open"); ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Go to the categories"); } /* (Edit Home: OK opens it; the yellow key is told on the row itself) */
     else if (S.zone == 1) { ks[n].k = K_LEFT; ks[n].k2 = K_RIGHT; ks[n++].l = T("Change"); ks[n].k = K_OK; ks[n].k2 = 0; ks[n++].l = T("All choices"); ks[n].k = K_BACK; ks[n].k2 = 0; ks[n++].l = T("Go to the categories"); }
@@ -1186,5 +1294,5 @@ static void draw(void) {
       x += (rtl ? -1 : 1) * (key_hint(x, cy, ks[i].k2 ? ks[i].k2 : ks[i].k, ks[i].l, WHITE_A(220), rtl) + 40); }
     gfx_offset_pop(); gfx_opacity_pop(); }
 }
-static void leave(void) { pstudio_demo_free(); homeedit_demo_free(); }
+static void leave(void) { adReord = 0; adGrab = 0; pstudio_demo_free(); homeedit_demo_free(); }
 Screen setScreen = { enter, leave, key, tick, draw, NULL, NULL, NULL };
