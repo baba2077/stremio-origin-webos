@@ -824,7 +824,8 @@ void lib_set_movie_watched(cJSON *lit, int on) {
   cJSON *s = cJSON_GetObjectItemCaseSensitive(lit, "state"); if (!s) return;
   if (on) { double tw = js_num(s, "timesWatched", 0) + 1; char iso[40]; now_iso(iso, sizeof iso); cJSON_DeleteItemFromObjectCaseSensitive(s, "timesWatched"); cJSON_AddNumberToObject(s, "timesWatched", tw);
     cJSON_DeleteItemFromObjectCaseSensitive(s, "lastWatched"); cJSON_AddStringToObject(s, "lastWatched", iso); cJSON_DeleteItemFromObjectCaseSensitive(s, "timeOffset"); cJSON_AddNumberToObject(s, "timeOffset", 0); }
-  else { cJSON_DeleteItemFromObjectCaseSensitive(s, "timesWatched"); cJSON_AddNumberToObject(s, "timesWatched", 0); cJSON_DeleteItemFromObjectCaseSensitive(s, "flaggedWatched"); cJSON_AddNumberToObject(s, "flaggedWatched", 0); }
+  else { cJSON_DeleteItemFromObjectCaseSensitive(s, "timesWatched"); cJSON_AddNumberToObject(s, "timesWatched", 0); cJSON_DeleteItemFromObjectCaseSensitive(s, "flaggedWatched"); cJSON_AddNumberToObject(s, "flaggedWatched", 0);
+    cJSON_DeleteItemFromObjectCaseSensitive(s, "timeOffset"); cJSON_AddNumberToObject(s, "timeOffset", 0); cJSON_DeleteItemFromObjectCaseSensitive(s, "duration"); cJSON_AddNumberToObject(s, "duration", 0); }
   cJSON_DeleteItemFromObjectCaseSensitive(s, "watchedEpisodes"); lib_save(lit);
 }
 int lib_movie_watched(const cJSON *l) { if (tw_movie(js_str(l, "_id", ""))) return 1; const cJSON *s = js_obj(l, "state"); if (!s) return 0; if (js_num(s, "timesWatched", 0) > 0) return 1;
@@ -921,9 +922,10 @@ static void lib_fill_art(cJSON *l, const char *type, const char *id, int fresh) 
 static cJSON *lib_for_mark(const Item *it) { cJSON *l = lib_get(it->id); int fresh = !l; if (!l) l = lib_new_item(it); if (fresh || !js_str(l, "name", "")[0]) lib_fill_art(l, it->type, it->id, fresh); return l; }
 static void set_watched(const Item *it, const cJSON *videos, int on) {
   cJSON *l = lib_for_mark(it);
-  if (strcmp(it->type, "series") && !ep_item(it)) { lib_set_movie_watched(l, on); return; }
+  if (strcmp(it->type, "series") && !ep_item(it)) { lib_set_movie_watched(l, on); tw_play_drop(it->id); return; }
   cJSON *own = NULL; if (!videos || !cJSON_GetArraySize(videos)) videos = videos_cached(it->id, &own); /* (its episodes from the disk copy when not in memory) */
-  if (videos) { if (ep_item(it)) series_mark_ep(l, videos, it->videoId, on); else series_mark_all(l, videos, on); }
+  if (ep_item(it)) { if (videos) series_mark_ep(l, videos, it->videoId, on); }
+  else { if (videos) series_mark_all(l, videos, on); else place_drop(l); tw_play_drop(it->id); }
   cJSON_Delete(own);
 }
 /* a mark by hand, told to Trakt as the library takes it (see traktwatch.h: only what Trakt lacks is added, unmarking

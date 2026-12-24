@@ -189,37 +189,40 @@ static const char *imdb_of(char *buf, size_t cap) {
 /* the mark button: focused, it opens sideways into the three marks (Love, Like, Not for me); Left / Right along them, OK
    sets the one under the focus (the one set already: OK takes it away) */
 static const int MKS[3] = { TASTE_LOVE, TASTE_LIKE, TASTE_NO };
-#define NSEG 4 /* the pill's parts: 0 Watched (the title, or the episode whose reviews are open), 1..3 Love, Like, Not for me */
+#define NSEG 3 /* the mark pill's parts: Love, Like, Not for me (Watched is its own eye button) */
 static int eye_ep(const char **lbl, const char **icon, float *w);
-static int seg_eye_on(void);
-static const char *seg_lbl(int j, const char **icon) { if (j == 0) { static char b[64]; const char *l, *ic; float w_; if (eye_ep(&l, &ic, &w_)) { *icon = ic; return l; } btn_label_now(B_EYE, b, sizeof b, icon); return b; } *icon = taste_mark_icon(MKS[j - 1]); return taste_mark_name(MKS[j - 1]); }
-static float mk_w(int j) { static float w[NSEG]; static unsigned lg; if (!w[1] || lg != i18n_gen() + 1) { lg = i18n_gen() + 1; for (int i = 1; i < NSEG; i++) w[i] = 21 + 34 + 12 + text_width(taste_mark_name(MKS[i - 1]), 26, 600, 0) + 26; }
-  if (j == 0) { const char *ic; return 21 + 34 + 12 + text_width(seg_lbl(0, &ic), 26, 600, 0) + 26; } return j > 0 && j < NSEG ? w[j] : BD; } /* (Watched's words change: measured as they are) */
+static const char *seg_lbl(int j, const char **icon) { if (j < 0 || j >= NSEG) j = 0; *icon = taste_mark_icon(MKS[j]); return taste_mark_name(MKS[j]); }
+static float mk_w(int j) { static float w[NSEG]; static unsigned lg; if (!w[0] || lg != i18n_gen() + 1) { lg = i18n_gen() + 1; for (int i = 0; i < NSEG; i++) w[i] = 21 + 34 + 12 + text_width(taste_mark_name(MKS[i]), 26, 600, 0) + 26; }
+  return j >= 0 && j < NSEG ? w[j] : BD; }
 static float mk_off(int j) { float o = 0; for (int i = 0; i < j && i < NSEG; i++) o += mk_w(i); return o; }
 static float mk_total(void) { return mk_off(NSEG); }
-static int mk_index(int m) { for (int j = 0; j < 3; j++) if (MKS[j] == m) return j + 1; return 1; } /* (arriving: on the mark set, else Love) */
+static int mk_index(int m) { for (int j = 0; j < NSEG; j++) if (MKS[j] == m) return j; return 0; } /* (arriving: on the mark set, else Love) */
 static double mkPopAt = -10; static int mkPopJ = -1; static Tween mkOnT[NSEG]; /* a part taken: its icon pops (0.34 s), its ring fades in or out */
-static void eye_toggle(void);
-static void mk_set(int j) { char im[32]; if (j < 0 || j >= NSEG) return; if (j == 0) { fpill_press(&D.pill); mkPopAt = app_now(); mkPopJ = 0; eye_toggle(); return; } /* (Watched: the title's, or the episode's in its reviews) */
-  if (!imdb_of(im, sizeof im)[0]) return; int m = taste_mark(im) == MKS[j - 1] ? TASTE_NONE : MKS[j - 1]; sound_play(SND_TOGGLE); fpill_press(&D.pill); mkPopAt = app_now(); mkPopJ = j; /* (the focus pill presses as Play's does) */ taste_set_mark(im, D.p.it.type, m); D.ver++; app_refresh_boards(); }
+static void mk_set(int j) { char im[32]; if (j < 0 || j >= NSEG) return;
+  if (!imdb_of(im, sizeof im)[0]) return; int m = taste_mark(im) == MKS[j] ? TASTE_NONE : MKS[j]; sound_play(SND_TOGGLE); fpill_press(&D.pill); mkPopAt = app_now(); mkPopJ = j; /* (the focus pill presses as Play's does) */ taste_set_mark(im, D.p.it.type, m); D.ver++; app_refresh_boards(); }
 static void make_btns(void) {
   char im[32]; int kinds[MAXBTN], n = 0;
   kinds[n++] = B_PLAY; /* always: the best stream on, it plays it (held: all of them); off, it opens the list */
   if (trailer_available(D.meta, ID())) kinds[n++] = B_TRAILER;
   if (D.collKey[0] && D.collN >= 2) kinds[n++] = B_COLL; /* (in a collection: before Similar) */
   kinds[n++] = B_SIMILAR; kinds[n++] = B_LIB; if (imdb_of(im, sizeof im)[0] && is_series()) kinds[n++] = B_REVIEWS; /* (a film: Down reaches its reviews; a series' Down is its episodes) */
-  if (SB_TASTE_MARKS && imdb_of(im, sizeof im)[0]) kinds[n++] = B_MARK; else kinds[n++] = B_EYE; /* (Watched is the mark pill's first part; alone only where there are no marks) */
+  kinds[n++] = B_EYE;
+  if (SB_TASTE_MARKS && imdb_of(im, sizeof im)[0]) kinds[n++] = B_MARK;
   int same = n == D.nbtn; for (int i = 0; same && i < n; i++) same = D.btn[i].kind == kinds[i];
   if (!same) { /* the buttons change (a trailer or the reviews became known): laid out again in place */
     for (int i = 0; i < n; i++) { Btn *b = &D.btn[i]; int keep = i < D.nbtn ? 1 : 0; float x = keep ? b->x.v : (i ? D.btn[i - 1].x.v + BD + BG : 0); memset(b, 0, sizeof *b); b->kind = kinds[i]; qt_set(&b->x, x); }
     D.nbtn = n; }
   if (D.btnIdx >= D.nbtn) D.btnIdx = D.nbtn - 1;
+  if (D.mkSel >= NSEG) D.mkSel = 0;
 }
 static Item meta_item(void) { Item it; memset(&it, 0, sizeof it); if (D.meta) sb_fill_item(&it, D.meta, D.p.it.type); else it = D.p.it; snprintf(it.id, sizeof it.id, "%s", ID()); snprintf(it.type, sizeof it.type, "%s", D.p.it.type); if (!it.name[0]) snprintf(it.name, sizeof it.name, "%s", D.p.it.name); return it; }
 static void toggle_watched_all(void) { /* the whole title: the rules are lib_set_watched's (stremio.c) */
   if (!D.meta) { toast(T("Could not load title"), 2000, NULL); return; }
-  Item it = meta_item(); snprintf(it.videoId, sizeof it.videoId, "%s", ID()); lib_set_watched(&it, js_arr(D.meta, "videos"), !watched_now());
+  Item it = meta_item(); snprintf(it.videoId, sizeof it.videoId, "%s", ID()); int next = !watched_now();
+  sound_play(SND_TOGGLE);
+  lib_set_watched(&it, js_arr(D.meta, "videos"), next);
   app_refresh_boards(); detail_refresh_watched();
+  toast(T(next ? "Marked as watched" : "Marked as unwatched"), 1800, NULL);
 }
 /* reviews: the panel, grown out of the button (for a series, with a switch between the show and the season in view) */
 static void show_reviews(void) { if (revpanel_page_k() > 0) { revpanel_page_close(); return; } /* (in them already: Reviews again scrolls back up) */ char im[32]; if (!imdb_of(im, sizeof im)[0]) { toast(T("No reviews for this title"), 2600, NULL); return; } Item it = meta_item(); int sl[40], n = 0; for (int i = 0; i < D.nseasons && n < 40; i++) if (D.seasons[i].n > 0) sl[n++] = D.seasons[i].n; revpanel_seasons(sl, n); /* the whole series first, then each season */
@@ -228,7 +231,7 @@ static void show_reviews(void) { if (revpanel_page_k() > 0) { revpanel_page_clos
 static int eye_ep(const char **lbl, const char **icon, float *w) {
   Item ep; if (!revpanel_page_episode(&ep)) return 0; int on = lib_is_marked_watched(&ep);
   *lbl = T(on ? "Mark episode as unwatched" : "Mark episode as watched"); *icon = on ? "eyeOff" : "eye"; *w = text_width(*lbl, 26, 600, 0); return 1; }
-static void eye_toggle(void) { Item ep; if (revpanel_page_episode(&ep)) { sound_play(SND_TOGGLE); lib_toggle_watched(&ep, js_arr(D.meta, "videos")); app_refresh_boards(); detail_refresh_watched(); } else toggle_watched_all(); } /* (in an episode's reviews: that episode) */
+static void eye_toggle(void) { Item ep; if (revpanel_page_episode(&ep)) { sound_play(SND_TOGGLE); lib_toggle_watched(&ep, js_arr(D.meta, "videos")); app_refresh_boards(); detail_refresh_watched(); toast(T(lib_is_marked_watched(&ep) ? "Marked as watched" : "Marked as unwatched"), 1800, NULL); } else toggle_watched_all(); } /* (in an episode's reviews: that episode) */
 static void btn_act(int kind) {
   if (kind == B_PLAY) { if (best_on()) play_best(); else { char vid[SB_VID]; if (play_target(vid, sizeof vid)) detail_open_streams(vid); } }
   else if (kind == B_TRAILER) detail_trailer(D.p.it.type, ID(), mname());
@@ -608,22 +611,21 @@ static void tick(float dt) {
 /* ---- drawing ---- */
 static void ptr_off(void) { if (topNav.active) { topNav.active = 0; } }
 static void ppl_focus(int i, int b) { (void)b; ptr_off(); if (D.col >= 1) return; if (D.zone != 3 || D.pIdx != i) { flush_season(); if (D.zone != 3) { D.pRingEnter = 1; timer_start(&D.pRingPop, 0.2f); } D.zone = 3; D.pIdx = i; paint(); } }
-static void btn_focus(int i, int b) { (void)b; ptr_off(); if (D.col >= 2) return; if (D.zone != 0 || D.btnIdx != i) { flush_season(); D.btnIdx = i; D.zone = 0; paint(); } }
+static void btn_focus(int i, int b) { (void)b; ptr_off(); if (D.col >= 2) return; if (D.zone != 0 || D.btnIdx != i) { flush_season(); D.btnIdx = i; D.zone = 0; if (i < D.nbtn && D.btn[i].kind == B_MARK) D.mkSel = mk_index(taste_mark(ID())); paint(); } }
 static void season_focus(int i, int b) { (void)b; ptr_off(); if (D.zone != 1 || D.seasonIdx != i) { D.zone = 1; paint(); } (void)i; }
 static void season_act(int i, int b) { (void)b; ptr_off(); D.zone = 1; if (i != D.seasonIdx) { flush_season(); D.seasonIdx = i; build_eps(); } paint(); }
 static void ep_focus(int i, int b) { (void)b; ptr_off(); if (D.zone != 2 || D.epIdx != i) { D.zone = 2; D.epIdx = i; paint(); } }
 static float bx_of(int i, int rtl, float lx) { return rtl ? lx - D.btn[i].x.v - BD : lx + D.btn[i].x.v; }
 static void mk_focus(int i, int j) { ptr_off(); if (D.col >= 2) return; if (D.zone != 0 || D.btnIdx != i || D.mkSel != j) { flush_season(); D.btnIdx = i; D.zone = 0; D.mkSel = j; paint(); } }
 static void mk_act(int i, int j) { mk_focus(i, j); mk_set(j); }
-static int seg_eye_on(void) { Item ep; return revpanel_page_episode(&ep) ? lib_is_marked_watched(&ep) : DC.wNow; }
-/* the mark button open: one capsule, Watched then the three marks side by side; the one set carries a chosen filter's accent ring (as
+/* the mark button open: one capsule, the three marks side by side; the one set carries a chosen filter's accent ring (as
    Discover's pills), the focus pill under the one focused. Taking one: the focus pill presses, its icon pops, the ring
    fades in (or out) */
 static void draw_mark(const Btn *b, int i, int rtl, float lx, float fo, float fy) {
   float la = b->la.v, tot = BD + (mk_total() - BD) * (b->f ? 1.0f : la), left = rtl ? lx - b->x.v - tot : lx + b->x.v;
   gfx_rrect(left + fo, fy, tot, BD, BD / 2, col_alpha(WHITE_A(46), 1 - 0.5f * b->fb.v));
   gfx_clip_push(left + fo, fy, tot, BD);
-  for (int j = 0; j < NSEG; j++) { float w = mk_w(j), sx = rtl ? lx - b->x.v - mk_off(j) - w : lx + b->x.v + mk_off(j); int on = j == 0 ? seg_eye_on() : DC.mark == MKS[j - 1], sel = b->f && j == D.mkSel; const char *sic, *slb = seg_lbl(j, &sic);
+  for (int j = 0; j < NSEG; j++) { float w = mk_w(j), sx = rtl ? lx - b->x.v - mk_off(j) - w : lx + b->x.v + mk_off(j); int on = DC.mark == MKS[j], sel = b->f && j == D.mkSel; const char *sic, *slb = seg_lbl(j, &sic);
     if (on && mkPopJ != j && mkOnT[j].to < 0.5f) tween_set(&mkOnT[j], 1); else tween_to(&mkOnT[j], on ? 1 : 0, 0.22f, EASE_CSS_EASE); tween_tick(&mkOnT[j], app_dt()); /* (set before this page: there at once; taken here: fades in) */
     float ok = mkOnT[j].v * (sel ? 0 : 1); if (ok > 0.003f) gfx_ring(sx + fo + 4, fy + 4, w - 8, BD - 8, (BD - 8) / 2, 2, col_alpha(ACC2, 0.9f * ok));
     uint32_t fg = sel ? ACC_FG : on ? WHITE_A(255) : WHITE_A(215);
@@ -648,8 +650,8 @@ static void draw_btns(float lx, int rtl) {
     if (b->kind == B_EYE) { float w_; if (eye_ep(&lbl, &icon, &w_)) lw = w_; } /* (an episode's reviews: its own Watched) */
     if (b->kind == B_MARK && (b->f || b->la.v > 0.001f)) { draw_mark(b, i, rtl, lx, fo, fy); continue; }
     if (D.col < 2) { float hw = b->f ? BD + lw + 26 : BD; hit_add(rtl ? x + BD - hw : x, 0, hw, BD, btn_focus, NULL, i, 0); }
-    int eyeOn = DC.wNow; { Item ep; if ((b->kind == B_EYE || b->kind == B_MARK) && revpanel_page_episode(&ep)) eyeOn = lib_is_marked_watched(&ep); }
-    uint32_t base = b->kind == B_PLAY ? acc_a(0.55f) : ((b->kind == B_EYE && eyeOn) || (b->kind == B_MARK && (DC.mark >= TASTE_LIKE || eyeOn))) ? acc_a(0.4f) : WHITE_A(46); /* (a title loved or liked: its mark lit as the eye is) */
+    int eyeOn = DC.wNow; { Item ep; if (b->kind == B_EYE && revpanel_page_episode(&ep)) eyeOn = lib_is_marked_watched(&ep); }
+    uint32_t base = b->kind == B_PLAY ? acc_a(0.55f) : ((b->kind == B_EYE && eyeOn) || (b->kind == B_MARK && DC.mark >= TASTE_LIKE)) ? acc_a(0.4f) : WHITE_A(46); /* (a title loved or liked: its mark lit as the eye is) */
     if (b->fb.v < 0.999f) gfx_circle(x + BD / 2 + fo, BD / 2 + fy, BD / 2, col_alpha(base, 1 - b->fb.v)); /* its own glass; the pill shows through once focused */
     uint32_t fg = b->f ? ACC_FG : WHITE_A(255);
     icon_draw(icon, rtl ? x + BD - 21 - 34 + fo : x + 21 + fo, 21 + fy, 34, fg);
