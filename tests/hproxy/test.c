@@ -46,6 +46,7 @@ static int g_s5_hits;
 static int g_s6_origin_hits;
 static int g_s6_cdn1_hits;
 static int g_s6_cdn2_hits;
+static int g_s8_client_closed_seen;
 
 /* Tap state to verify tap survives mid-stream resumes in order */
 typedef struct {
@@ -309,6 +310,37 @@ static void *srv_conn(void *arg) {
     g_s6_cdn2_hits++;
     pthread_mutex_unlock(&srv_mu);
     send_body_slice(fd, r0, r1, has_range, 0);
+  } else if (!strcmp(path, "/s7/tiny.mkv")) {
+    pthread_mutex_unlock(&srv_mu);
+    const char *resp = "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nContent-Length: 4\r\nConnection: close\r\n\r\n#EX!";
+    write_all_srv(fd, resp, strlen(resp));
+  } else if (!strcmp(path, "/s8/big.mkv")) {
+    pthread_mutex_unlock(&srv_mu);
+    const size_t total = 8u << 20;
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof hdr,
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: video/x-matroska\r\n"
+                      "Accept-Ranges: bytes\r\n"
+                      "Content-Length: %zu\r\n"
+                      "Connection: close\r\n\r\n",
+                      total);
+    if (write_all_srv(fd, hdr, (size_t)hl)) {
+      unsigned char blk[16384];
+      memset(blk, 'A', sizeof blk);
+      size_t sent = 0;
+      while (sent < total) {
+        size_t chunk = total - sent;
+        if (chunk > sizeof blk) chunk = sizeof blk;
+        if (!write_all_srv(fd, blk, chunk)) {
+          pthread_mutex_lock(&srv_mu);
+          g_s8_client_closed_seen = 1;
+          pthread_mutex_unlock(&srv_mu);
+          break;
+        }
+        sent += chunk;
+      }
+    }
   } else {
     pthread_mutex_unlock(&srv_mu);
     const char *resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -510,6 +542,87 @@ int main(void) {
   printf("ok: s6 relative Location after 403 refresh (origin=%d, cdn1=%d, cdn2=%d)\n",
          g_s6_origin_hits, g_s6_cdn1_hits, g_s6_cdn2_hits);
 
+  /* 7. Short sniffed response (< 7 bytes starting with "#EX") must close tap opened in sniff_pass() */
+  memset(&ts, 0, sizeof ts);
+  ts.buf = calloc(1, 64);
+  ts.cap = 64;
+  pthread_mutex_init(&ts.mu, NULL);
+  snprintf(src, sizeof src, "http://127.0.0.2:%d/s7/tiny.mkv", g_port);
+  CHECK(hproxy_tap_url(src, &g_tap_ops, &ts, local, sizeof local) == 1, "s7 hproxy_tap_url");
+  st = fetch_local(local, got, 64, &n, 0);
+  CHECK(st == 200 && n == 4 && memcmp(got, "#EX!", 4) == 0, "s7 st=%d n=%zu", st, n);
+  for (int i = 0; i < 40; i++) {
+    pthread_mutex_lock(&ts.mu);
+    int done = (ts.opens == 1 && ts.closes == 1);
+    pthread_mutex_unlock(&ts.mu);
+    if (done) break;
+    usleep(25000);
+  }
+  CHECK(ts.opens == 1 && ts.closes == 1 && ts.bytes == 4,
+        "s7 tap leak: opens=%d closes=%d bytes=%lld", ts.opens, ts.closes, ts.bytes);
+  hproxy_drop(local);
+  free(ts.buf);
+  printf("ok: s7 short sniffed response closes tap (opens=%d, closes=%d)\n", ts.opens, ts.closes);
+
+  /* 8. Stalled client that stops reading must unblock and close tap/upstream promptly on hproxy_drop() */
+  memset(&ts, 0, sizeof ts);
+  ts.buf = calloc(1, 1024);
+  ts.cap = 1024;
+  pthread_mutex_init(&ts.mu, NULL);
+  snprintf(src, sizeof src, "http://127.0.0.2:%d/s8/big.mkv", g_port);
+  CHECK(hproxy_tap_url(src, &g_tap_ops, &ts, local, sizeof local) == 1, "s8 hproxy_tap_url");
+  {
+    char host[64] = "", path[512] = "";
+    int lport = 0;
+    CHECK(sscanf(local, "http://%63[^:]:%d%511s", host, &lport, path) == 3, "s8 parse url");
+    int cfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(cfd >= 0, "s8 socket");
+    if (cfd >= 0) {
+      int rcv = 4096;
+      setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
+      struct sockaddr_in a;
+      memset(&a, 0, sizeof a);
+      a.sin_family = AF_INET;
+      a.sin_addr.s_addr = inet_addr(host);
+      a.sin_port = htons((uint16_t)lport);
+      CHECK(connect(cfd, (struct sockaddr *)&a, sizeof a) == 0, "s8 connect");
+      char req[1024];
+      int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n", path, host, lport);
+      CHECK(write_all_srv(cfd, req, (size_t)rl), "s8 send req");
+      /* Wait until server starts streaming and fills the loopback send buffer (client never reads) */
+      for (int i = 0; i < 40; i++) {
+        pthread_mutex_lock(&ts.mu);
+        int opened = ts.opens > 0;
+        pthread_mutex_unlock(&ts.mu);
+        if (opened) break;
+        usleep(50000);
+      }
+      usleep(200000);
+      long long d0 = now_ms();
+      hproxy_drop(local);
+      int closed_seen8 = 0;
+      for (int i = 0; i < 50; i++) {
+        pthread_mutex_lock(&ts.mu);
+        int tap_done = (ts.opens > 0 && ts.closes == ts.opens);
+        pthread_mutex_unlock(&ts.mu);
+        pthread_mutex_lock(&srv_mu);
+        closed_seen8 = g_s8_client_closed_seen;
+        pthread_mutex_unlock(&srv_mu);
+        if (tap_done && closed_seen8) break;
+        usleep(50000);
+      }
+      long long ddt = now_ms() - d0;
+      CHECK(ts.opens >= 1 && ts.closes == ts.opens && closed_seen8 == 1 && ddt < 2500,
+            "s8 stalled drop failed: opens=%d closes=%d srv_closed=%d dt=%lld ms",
+            ts.opens, ts.closes, closed_seen8, ddt);
+      close(cfd);
+      printf("ok: s8 stalled client aborted by hproxy_drop (%lld ms, opens=%d, closes=%d)\n",
+             ddt, ts.opens, ts.closes);
+    }
+  }
+  free(ts.buf);
+
+  usleep(150000); /* allow final detached serve threads to free ServeCtx before LSan exit check */
   free(got);
   g_stop = 1;
   close(g_lsock);
