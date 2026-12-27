@@ -39,7 +39,7 @@
 #include <time.h>
 
 #define API __attribute__((visibility("default")))
-#define QMAX (8u << 20)
+#define QMAX (4u << 20)
 #define IOBUF (64 << 10)
 #define LOOK 4
 #define EPS 0.0015
@@ -317,7 +317,7 @@ static SbdSrc *sbd_open(sbd_read rd, void *ud, long long size, int audioOrd, int
   s->rd = rd; s->ud = ud; s->size = size; s->stop = stop; s->next = -1; s->vi = s->ai = -1; av_log_set_level(getenv("SB_DTS_AVLOG") ? AV_LOG_WARNING : AV_LOG_FATAL); /* (SB_DTS_AVLOG=1: the library's own warnings) */
   int r; unsigned char *b = av_malloc(IOBUF);
   s->io = b ? avio_alloc_context(b, IOBUF, 0, s, io_read, NULL, io_seek) : NULL; s->ic = avformat_alloc_context();
-  if (!s->io || !s->ic) { av_free(b); snprintf(err, errn, "out of memory"); goto fail; }
+  if (!s->io || !s->ic) { if (!s->io) av_free(b); snprintf(err, errn, "out of memory"); goto fail; }
   s->ic->pb = s->io; s->ic->flags |= AVFMT_FLAG_CUSTOM_IO; s->ic->interrupt_callback.callback = interrupted; s->ic->interrupt_callback.opaque = s;
   if ((r = avformat_open_input(&s->ic, NULL, NULL, NULL)) < 0) { say(err, errn, "not a file this reads", r); goto fail; } /* (no stream-info pass: the container's head describes every track) */
   for (unsigned i = 0, na = 0; i < s->ic->nb_streams; i++) { AVCodecParameters *p = s->ic->streams[i]->codecpar;
@@ -367,7 +367,7 @@ static SbdSrc *sbd_open(sbd_read rd, void *ud, long long size, int audioOrd, int
   /* the sound: decoded, then AC3 */
   const AVCodec *dc = avcodec_find_decoder(A->codecpar->codec_id);
   if (!dc) { snprintf(err, errn, "no decoder for this sound"); goto fail; }
-  s->dec = avcodec_alloc_context3(dc); avcodec_parameters_to_context(s->dec, A->codecpar); s->dec->pkt_timebase = s->atb;
+  s->dec = avcodec_alloc_context3(dc); if (!s->dec) { snprintf(err, errn, "out of memory"); goto fail; } avcodec_parameters_to_context(s->dec, A->codecpar); s->dec->pkt_timebase = s->atb;
   AVDictionary *o = NULL; int ch = A->codecpar->ch_layout.nb_channels;
   int isThd = A->codecpar->codec_id == AV_CODEC_ID_TRUEHD || A->codecpar->codec_id == AV_CODEC_ID_MLP;
   int six = ch >= 6 || (!ch && isThd);
