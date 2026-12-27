@@ -414,18 +414,37 @@ void img_pump(void) {
 }
 void img_release_unused(int keepMb) {
   long keep = keepMb > 0 ? (long)keepMb * 1024 * 1024 : budgetBytes;
+  if (keepMb > 0 && keepMb <= 4) {
+    if (upCur) {
+      if (upCur->upTex) gfx_tex_recycle(upCur->upTex, upCur->pw, upCur->ph, upCur->pch, 1);
+      upCur->upTex = 0; free(upCur->px); upCur->px = NULL; upCur->state = 2; upCur->wantTex = 0; upCur = NULL;
+    }
+    pthread_mutex_lock(&mu);
+    Img *d = doneHead; doneHead = NULL; dn = 0;
+    pthread_mutex_unlock(&mu);
+    while (d) {
+      Img *nx = d->dnext; d->dnext = NULL; d->inDone = 0;
+      free(d->px); d->px = NULL;
+      if (!d->tex) { d->wantTex = 0; d->state = 2; }
+      d = nx;
+    }
+  }
   if (usedBytes <= keep) return;
   /* drop the least recently used textures until under the budget; keep what was drawn in the last few frames */
   for (int pass = 0; pass < 8 && usedBytes > keep; pass++) {
     unsigned oldest = 0xffffffffu;
     for (int b = 0; b < BUCKETS; b++) for (Img *i = table[b]; i; i = i->next) if (i->tex && !i->pin && i->lastUse < oldest) oldest = i->lastUse;
-    if (oldest == 0xffffffffu) return;
-    if (frameNo - oldest < (pass < 4 ? 120u : 3u)) { if (pass < 4 && usedBytes > keep + keep / 8) { pass = 3; continue; } return; } /* what was on screen in the last 2 s stays (a step back never reloads it); a real overflow (an eighth over) takes what was not drawn in the last 3 frames: before, that step was never reached once all were that recent, and a fast scroll went to 67 of 40 MB (Android TV's stress loops) */
+    if (oldest == 0xffffffffu) break;
+    if (frameNo - oldest < (pass < 4 ? 120u : 3u)) { if (pass < 4 && usedBytes > keep + keep / 8) { pass = 3; continue; } break; } /* what was on screen in the last 2 s stays (a step back never reloads it); a real overflow (an eighth over) takes what was not drawn in the last 3 frames: before, that step was never reached once all were that recent, and a fast scroll went to 67 of 40 MB (Android TV's stress loops) */
     for (int b = 0; b < BUCKETS; b++) for (Img *i = table[b]; i; i = i->next)
       if (i->tex && !i->pin && i->lastUse <= oldest + 30) { gfx_tex_recycle(i->tex, i->pw, i->ph, i->pch, 1); i->tex = 0; usedBytes -= i->bytes; i->bytes = 0; i->evictAt = mono_s(); stEvict++;
         /* loaded again (from its small copy) only when it is asked for again: queueing it at once made a loop under
            memory pressure (decode, upload, evict, decode...) that filled the queue, and a new backdrop could not get in */
         i->state = 2; i->wantTex = 0; }
+  }
+  if (keepMb > 0 && keepMb <= 4 && usedBytes > keep) {
+    for (int b = 0; b < BUCKETS && usedBytes > keep; b++) for (Img *i = table[b]; i && usedBytes > keep; i = i->next)
+      if (i->tex && i->pin && frameNo - i->lastUse >= 3) { gfx_tex_recycle(i->tex, i->pw, i->ph, i->pch, 1); i->tex = 0; usedBytes -= i->bytes; i->bytes = 0; i->evictAt = mono_s(); stEvict++; i->state = 2; i->wantTex = 0; }
   }
 }
 void img_cover_uv(float ta, float ba, int top, float *u0, float *v0, float *u1, float *v1) {

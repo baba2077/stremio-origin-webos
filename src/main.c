@@ -18,6 +18,9 @@ static volatile int profN; /* the profiler is the TV's */
 #else
 #include <ucontext.h>
 #include <time.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 /* a crash on the TV: the fault address, the program counter and the link register plus where the binary is
    mapped, enough to resolve the place from the unstripped build (build/webos/stremioorigin.dbg) */
 /* SB_PROF=1: a sampling profiler (SIGPROF every 2 ms records the program counter; the frame log prints the
@@ -197,15 +200,27 @@ static void gl_config(int cfg) { /* 0 RGBA8, 1 RGB8 (no alpha), 2 RGB565; never 
    (in front, and behind another app: #69) */
 static void mem_guard(void) {
   {
-      static Uint32 gAt; static int gLvl; if (SDL_GetTicks() - gAt >= 2000) { gAt = SDL_GetTicks(); int rss, swp; plat_mem_self(&rss, &swp); int fr = plat_mem_free_mb(), tot = plat_mem_total_mb();
-        int lvl = 0; if (tot > 0 && rss > 0) { if (rss > tot * 30 / 100) lvl = 1; if (rss > tot * 40 / 100) lvl = 2; }
-        int fr1 = tot > 800 ? 100 : 60, fr2 = tot > 800 ? 60 : 35;
-        if (fr >= 0 && fr < fr1 && lvl < 1) lvl = 1; if (fr >= 0 && fr < fr2) lvl = 2; /* (a 641 MB TV runs with 70-120 MB free; larger sets with heavy video pipelines need more headroom) */
+      static Uint32 gAt; static int gLvl, gFilm; if (SDL_GetTicks() - gAt >= 2000) { gAt = SDL_GetTicks(); int rss, swp; plat_mem_self(&rss, &swp); int fr = plat_mem_free_mb(), tot = plat_mem_total_mb();
+        int lvl = 0;
+        if (tot >= 800 && tot < 1800) {
+          if (rss > 130) lvl = 1;
+          if (rss > 180) lvl = 2;
+        } else if (tot > 0 && rss > 0) {
+          if (rss > tot * 30 / 100) lvl = 1;
+          if (rss > tot * 40 / 100) lvl = 2;
+        }
+        int fr1 = tot >= 1800 ? 120 : tot >= 800 ? 150 : 60, fr2 = tot >= 1800 ? 70 : tot >= 800 ? 105 : 35;
+        if (fr >= 0 && fr < fr1 && lvl < 1) lvl = 1; if (fr >= 0 && fr < fr2) lvl = 2;
         int film = player_open() && !player_page_under();
-        if (lvl >= 2) { img_release_unused(4); gfx_pool_clear(); }
-        else if (lvl == 1) { img_release_unused(img_budget_mb() / 2); gfx_pool_clear(); }
-        else if (film) { img_release_unused(12); gfx_pool_clear(); } /* (back on the page, they come again as they are drawn) */
-        { extern void sp_mem_level(int); sp_mem_level(lvl); } /* the seek previews' decoders rest while the TV is nearly out */
+        extern void sp_trim(void); extern void sp_mem_level(int);
+        if (lvl >= 2) { img_release_unused(4); gfx_pool_clear(); sp_trim(); text_gc(); }
+        else if (lvl == 1) { img_release_unused(film ? 6 : img_budget_mb() / 2); gfx_pool_clear(); sp_trim(); }
+        else if (film) { img_release_unused(tot > 0 && tot < 1800 ? 8 : 12); gfx_pool_clear(); } /* (back on the page, they come again as they are drawn) */
+        sp_mem_level(lvl); /* the seek previews' decoders rest while the TV is nearly out */
+#ifdef __GLIBC__
+        if (lvl >= 1 || lvl != gLvl || (film && !gFilm)) malloc_trim(0);
+#endif
+        gFilm = film;
         if (lvl != gLvl) { fprintf(stderr, "[mem] guard %d -> %d: app %d MB, TV free %d MB of %d%s\n", gLvl, lvl, rss, fr, tot, film ? " (a film plays)" : ""); gLvl = lvl; } } }
 }
 static int SDLCALL bg_watch(void *ud, SDL_Event *e) { (void)ud; if (e->type == SDL_APP_WILLENTERBACKGROUND || e->type == SDL_APP_DIDENTERBACKGROUND) applog_heartbeat(0);
@@ -220,6 +235,11 @@ static int SDLCALL bg_watch(void *ud, SDL_Event *e) { (void)ud; if (e->type == S
   return 0; } /* (Android: the loop then stops inside SDL_PollEvent) */
 int main(int argc, char **argv) {
   (void)argc; (void)argv;
+#if defined(__GLIBC__) && defined(SB_WEBOS)
+  mallopt(M_ARENA_MAX, 2);
+  mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+  mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
   /* webOS hands a native app its launch parameters as JSON in its first argument: a phone opening it to play something
      says {"cast":1} (Android TV: the link's ?cast=1, or SB_LAUNCH_CAST) */
   app_launch_params(getenv("SB_LAUNCH_CAST") ? "{\"cast\":1}" : argc > 1 ? argv[1] : NULL);
@@ -303,7 +323,11 @@ int main(int argc, char **argv) {
   cache_prune_start(400);
 #endif
   snprintf(p, sizeof p, "%s/cache", store_data_dir()); img_init(p); img_set_draw_scale(gfx_scale());
+#ifdef SB_WEBOS
+  if (memMb > 0) img_set_budget_mb(memMb < 1800 ? 36 : memMb < 2600 ? 80 : 144); /* pictures under the RAM the TV has (1222 MB TVs must stay well under 128 MB) */
+#else
   if (memMb > 0) img_set_budget_mb(memMb < 1200 ? 40 : memMb < 3000 ? 128 : 192); /* pictures under the RAM the TV has (the shared atlas, backdrop and text add ~20 MB) */
+#endif
   i18n_init(plat_asset_dir(), getenv("SB_LANG") ? getenv("SB_LANG") : store_get("uiLang", "auto")); /* SB_LANG=ar: development */
   crashrep_stage("fonts"); if (!text_init(plat_asset_dir(), gfx_scale())) return 1;
   if (getenv("SB_WHOS_FIT")) { extern int whos_fit_check(const char *assetDir); int bad = whos_fit_check(plat_asset_dir()); return bad ? 2 : 0; } /* (development / test: the words of the profiles pages in every language) */
@@ -357,7 +381,19 @@ int main(int argc, char **argv) {
     Uint32 tEv = SDL_GetTicks() - tEv0;
     applog_heartbeat(app_focused() && !app_behind() && crashrep_power_on()); /* (the freeze watchdog: a pass of the loop; watched only in front, with the focus, the TV on) */
     Uint32 tP0 = SDL_GetTicks(); net_pump(); sb_meta_tick(); Uint32 tNet = SDL_GetTicks() - tP0; store_pump(); { extern void coll_pump(void); coll_pump(); } p2p_pump();
-    if (app_behind()) { app_tick_behind(dtReal < 0.25f ? dtReal : 0.25f); mem_guard(); if (app_behind()) SDL_WaitEventTimeout(NULL, 100); continue; } /* behind another app (#69): nothing drawn, no pictures, no pace; a key or the focus wakes it at once (and back in front: drawn at once) */
+    static int wasBehind;
+    if (app_behind()) {
+      if (!wasBehind) {
+        wasBehind = 1;
+        extern void sp_trim(void);
+        img_release_unused(4); gfx_pool_clear(); sp_trim(); text_gc();
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
+      }
+      app_tick_behind(dtReal < 0.25f ? dtReal : 0.25f); mem_guard(); if (app_behind()) SDL_WaitEventTimeout(NULL, 100); continue;
+    } /* behind another app (#69): nothing drawn, no pictures, no pace; a key or the focus wakes it at once (and back in front: drawn at once) */
+    wasBehind = 0;
     img_frame(); Uint32 tI0 = SDL_GetTicks(); img_pump(); Uint32 tImg = SDL_GetTicks() - tI0; static double accPre; double accPreFrame = SDL_GetTicks() - tP0 + tEv; accPre += accPreFrame;
     run_script(script, frame); stress_tick();
     { static int hangAt = -2; if (hangAt == -2) hangAt = getenv("SB_HANG_AT") ? atoi(getenv("SB_HANG_AT")) : -1; if (frame == hangAt) { fprintf(stderr, "[dev] a 20 s freeze, to test its report\n"); SDL_Delay(20000); } } /* development: the main loop stuck at that frame */
