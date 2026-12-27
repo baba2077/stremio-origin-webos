@@ -1,14 +1,14 @@
 {
   "id": "tv.stremioorigin.app",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "type": "native",
   "title": "Stremio Origin",
   "appDescription": "A native app for Stremio addons, written in C. You bring the account and addons; it ships empty. 28 languages. Unofficial.",
   "iconUri": "https://baba2077.github.io/stremio-origin-webos/icon.png",
   "sourceUrl": "https://github.com/baba2077/stremio-origin-webos",
   "rootRequired": false,
-  "ipkUrl": "https://baba2077.github.io/stremio-origin-webos/tv.stremioorigin.app_1.2.6_arm.ipk",
+  "ipkUrl": "https://baba2077.github.io/stremio-origin-webos/tv.stremioorigin.app_1.2.7_arm.ipk",
   "ipkHash": {
-    "sha256": "e0f36868d0c187b1e3a380fcf7789fa17aecc44a9f9b6012945f3f57a3fa1cc5"
+    "sha256": "922d3fd26f6e0f39727609a96535c22d21a1ba01ede174e7305057dbf4eb856b"
   }
 }
