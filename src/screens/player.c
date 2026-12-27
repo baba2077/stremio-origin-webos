@@ -30,6 +30,9 @@
 #include <ctype.h>
 #include <strings.h>
 #include <time.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include "core/p2p.h"
 #include "core/waitlines.h"
 #include "platform/plat.h"
@@ -296,7 +299,7 @@ static void status_tick(void) { if (statusPend && (P.live || now_() - statusAt >
 static int film_heavy(void) { char t[2048], l[2048]; best_stream_info(&P.st, t, sizeof t); size_t i = 0; for (; t[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)t[i]); l[i] = 0;
   char hd[32]; best_hdr_of(t, hd, sizeof hd); const char *rs = best_res_of(t); int res = rs ? atoi(rs) : 0;
   return hd[0] || res >= 1440 || strstr(l, "2160") || strstr(l, "remux") || P.st.size > 12e9 || P.size > 12e9; }
-static int ps_wanted(void) { double fs = P.st.size > 0 ? P.st.size : P.size; return fs >= 20e9 && prev_enabled() && prev_available() && !P.adopt && !P.isTrailer && !P.isHls && !P.isP2p && !strncmp(P.url, "http", 4) && !live_title(); } /* (a film of 20 GB or more, a remux: a copy 2.5x lighter makes its pictures once proven the same cut; any other its own) */
+static int ps_wanted(void) { int tot = plat_mem_total_mb(); if (tot > 0 && tot < 1800) return 0; double fs = P.st.size > 0 ? P.st.size : P.size; return fs >= 20e9 && prev_enabled() && prev_available() && !P.adopt && !P.isTrailer && !P.isHls && !P.isP2p && !strncmp(P.url, "http", 4) && !live_title(); } /* (a film of 20 GB or more, a remux: a copy 2.5x lighter makes its pictures once proven the same cut; disabled on low-RAM TVs) */
 static MkvSession *prev_src_pick(void) {
   if (!P.ps.on || !mkv) return mkv;
   MkvSession *cs = ps_session();
@@ -997,6 +1000,7 @@ static void auto_audio(void) {
    Not for a stream that isn't a plain http file, nor HEVC where this TV showed it can't play it from HLS. */
 static int dv7_wanted(void);
 static void auto_sub(void);
+static void relay_drop(void);
 static int aud_copyable(const char *codec);
 static int dv_strip_needed(void) { const TvCaps *c = best_caps(); return c && !c->dv; }
 static int label_has_dv(const char *lab) {
@@ -1111,6 +1115,7 @@ static int dv_strip_convert(const char *why) {
   else if (sub_pictures() && P.mkvTracksOk && mkv && pics_here() && !picsubs_known()) picConvWait = 1;
   else if (sub_pictures()) { P.txtAgain = 0; toast(T("Couldn\xe2\x80\x99t load these subtitles"), 3000, NULL); subs_off(); P.autoSubDone = 0; auto_sub(); }
   video_unload();
+  relay_drop();
   hls_conv_start(P.url, ord, (mkv_has_index(mkv) == 0 ? HC_NOINDEX : 0) | HC_STRIP_DV | (copy ? HC_COPYAUDIO : 0));
   fprintf(stderr, "[dv] stripping Dolby Vision to HDR10 base (%s): audio track %d %s, from %.0f s\n", why, ord, copy ? "copied" : "as Dolby Digital", P.dts.convAt);
   toast(T("Playing in HDR10…"), 3500, NULL);
@@ -1155,6 +1160,7 @@ static void dts_conv_tick(void) {
     fprintf(stderr, "[dts] playing the converted stream (%s, %s; %s) from %.0f s\n", ci.indexed ? "segments" : "one stream", ci.vcodec, ci.path, at);
     crashrep_ctx("conv", "playing: %s, %s, %s, opened in %.1f s", ci.indexed ? "segments" : "one stream", ci.vcodec, ci.path, now_() - P.dts.convT0); ctx_playing_soon = 1;
     P.dts.dvSeen = 0; P.dts.dvAt = 0;
+    relay_drop(); img_release_unused(4); gfx_pool_clear();
     if (ci.indexed) video_load(url); else video_load_timed(url, ci.dur);
     return;
   }
@@ -2298,7 +2304,7 @@ static int relay_wanted(void) { const char *e = getenv("SB_RELAY"); if (e) retur
 }
 static const char *play_url(void) { return P.relay[0] && !P.relayOff ? P.relay : P.url; }
 static const HpTapOps relayTap = { mkv_tap_open, mkv_tap_feed, mkv_tap_close, mkv_tap_ref };
-static void relay_drop(void) { if (P.relay[0]) hproxy_tap_off(P.relay); P.relay[0] = 0; P.relayOff = 0; }
+static void relay_drop(void) { if (P.relay[0]) hproxy_drop(P.relay); P.relay[0] = 0; P.relayOff = 0; }
 static void dts_defer_tick(void) {
   if (P.dts.conv) { P.dts.deferUntil = 0; return; } /* (started meanwhile, from the file's head) */
   int listed = mkv_listed(mkv); if (!listed && mkv_state(mkv) != MKV_FALLBACK && now_() < P.dts.deferUntil) return;
@@ -2384,7 +2390,7 @@ static void prepare(const char *vid, double startAt, int keepSubs) {
   int again = P.open; char type[16]; snprintf(type, sizeof type, "%s", P.type);
   float artWas = again ? P.artA.v : 1; /* the art comes back from where it is (the page's .45 s), never at once */
   if (again && P.live && artWas < 0.999f) hand_snap();
-  if (again) { video_unload(); hls_conv_stop(); P.live = 0; P.txtAgain = 0; asssubs_close(); picsubs_close(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } if (P.isP2p || P.resolving) p2p_player_switching(); } /* (another source inside the player: the torrent kept until the next one is known, p2p.c) */
+  if (again) { video_unload(); hls_conv_stop(); P.live = 0; P.txtAgain = 0; asssubs_close(); picsubs_close(); pics_tex_drop(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } if (P.isP2p || P.resolving) p2p_player_switching(); } /* (another source inside the player: the torrent kept until the next one is known, p2p.c) */
   SubEntry *keep = NULL, *keepA = NULL; int nkeep = 0, nkeepA = 0; if (again && keepSubs && !strcmp(vid, P.vid)) { if (P.nExt) { keep = P.ext; nkeep = P.nExt; P.ext = NULL; } if (P.nAdx) { keepA = P.adx; nkeepA = P.nAdx; P.adx = NULL; } }
   cJSON *meta = P.meta; P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear();
   char id[SB_ID]; snprintf(id, sizeof id, "%s", P.id); char name[256]; snprintf(name, sizeof name, "%s", P.name); char poster[512]; snprintf(poster, sizeof poster, "%s", P.poster); char bg[512]; snprintf(bg, sizeof bg, "%s", P.bg); char logo[512]; snprintf(logo, sizeof logo, "%s", P.logo); unsigned subReq = P.subReq, adxReq = P.adxReq;
@@ -2622,7 +2628,25 @@ int player_cast_state(double *pos, double *du, char *title, int cap) {
   *pos = video_time(); *du = dur();
   return vs == VID_ENDED ? 4 : vs == VID_ERROR ? 5 : paused() ? 3 : vs == VID_LOADING || vs == VID_BUFFERING ? 1 : 2;
 }
-static void finish_close(void) { if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */ { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */ sync_stop(0); gfx_target_free(&handSnap); mo_set(&handA, 0); if (!keepVideo) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */ asssubs_close(); relay_drop(); if (mkv) { prevspike_stop(); sp_close(); mkv_close(mkv); mkv = NULL; } p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0; if (P.meta) cJSON_Delete(P.meta); P.meta = NULL; subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear(); memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL; app_refresh_boards(); }
+static void finish_close(void) {
+  if (hub_on() && hub_player_mode()) hub_close(); /* (one from Home stays: it is the page) */
+  { extern void detail_refresh_watched(void); detail_refresh_watched(); } /* the title page under it: its ticks as they are now */
+  sync_stop(0); gfx_target_free(&handSnap); mo_set(&handA, 0);
+  if (!keepVideo) video_unload(); keepVideo = 0; /* (back into its preview: it plays on there) */
+  hls_conv_stop();
+  asssubs_close(); picsubs_close(); pics_tex_drop(); relay_drop();
+  prevspike_stop(); sp_close();
+  { int tot = plat_mem_total_mb(); if (tot > 0 && tot < 1800) ps_cancel(); }
+  if (mkv) { mkv_close(mkv); mkv = NULL; }
+  p2p_player_closed(); p2pTok++; metaTok++; P.open = 0; P.closing = 0;
+  if (P.meta) cJSON_Delete(P.meta); P.meta = NULL;
+  subs_free(P.cues, P.ncues); free(P.ext); free(P.adx); srcs_free(); cols_clear();
+  memset(&P, 0, sizeof P); sub_reset(); free(extAss); extAss = NULL;
+  app_refresh_boards();
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
+}
 static int closeNext, closeSim, closeArt; static double closeAt, closeT0; /* closeArt: closed on the loading screen (its line and words fade as the logo flies back) */
 /* what plays, for a crash report's context (core/crashrep.c reads the last such line): its kind, container, picture and
    sound, and torrent / HLS / direct / the phone's file; never a title or an address */
@@ -2959,7 +2983,7 @@ void player_tick(float dt) {
   if (vs == VID_ERROR && !P.failed && P.started && P.isP2p && !P.p2pRetried && p2p_moved_recently()) { /* the torrent's storage moved (a USB drive pulled out): the same stream once more, same moment */
     P.p2pRetried = 1; P.startAt = P.lastPos > 0 ? P.lastPos : 0; P.didResume = 0; P.live = 0; fprintf(stderr, "[player] stream error after the torrent storage moved: again at %.0f s\n", P.startAt); video_load(P.url); tv_text_again(); vs = video_state(); }
   if (vs == VID_ERROR && !P.failed && P.started && live_reload("stream error")) vs = video_state();
-  if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_tap_off(P.relay); fprintf(stderr, "[player] error through the relay: the file straight at %.0f s\n", P.lastPos); if (!live_title()) net_save_pos(); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay, from the same moment) */
+  if (vs == VID_ERROR && !P.failed && P.started && P.relay[0] && !P.relayOff) { P.relayOff = 1; hproxy_drop(P.relay); fprintf(stderr, "[player] error through the relay: the file straight at %.0f s\n", P.lastPos); if (!live_title()) net_save_pos(); video_load(P.url); tv_text_again(); vs = video_state(); } /* (as before the relay, from the same moment) */
   if (vs == VID_ERROR && !P.failed && P.started) { if (P.alt[0] && !P.altTried) { P.altTried = 1; fprintf(stderr, "[player] error, the fallback URL\n"); video_load(P.alt); tv_text_again(); } else { if (!P.errAt) P.errAt = now_(); if (!P.sizeTok || P.sizeAns || now_() - P.errAt > 4) fail(fail_reason()); } } /* the first URL failed: the same file the other way; the reason waits for the server's answer (4 s at most) */
   /* a channel that loaded and shows no picture 12 s on (it answers, then nothing: a dead origin behind a CDN, a key
      refused, a playlist that never moves): its next stream, as an error would; the preview gives up the same way */
@@ -2983,7 +3007,7 @@ void player_tick(float dt) {
   if (!P.isTrailer && video_state() == VID_PLAYING && now_() - P.hdrAt >= 2) { P.hdrAt = now_(); char h[24] = ""; video_hdr(h, sizeof h); if (!h[0]) snprintf(h, sizeof h, "?"); /* the TV's own report, followed through the film: one string a change */
     if (strcmp(h, P.hdrNow) && P.hdrN < 6) { char tt[16]; fmt_time(video_time(), tt, sizeof tt); size_t l = strlen(P.hdrTrail); snprintf(P.hdrTrail + l, sizeof P.hdrTrail - l, "%s%s from %s", l ? ", " : "", h, tt); snprintf(P.hdrNow, sizeof P.hdrNow, "%s", h); P.hdrN++; } } /* (the converted stream plays: the reports' line says so) */
   sub_check(); ass_sync(); pics_sync(); fmt_probe_tick();
-  sp_hold(P.dts.conv == 1); /* (a conversion opening: the previews wait until its stream plays) */
+  { int tot = plat_mem_total_mb(); sp_hold((tot > 0 && tot < 1800) ? (P.dts.conv != 0) : (P.dts.conv == 1)); } /* (low-RAM TVs: keep background previews paused throughout conversion) */
   if (P.pw.on && P.dts.conv) pw_end("a conversion: the film first"); /* (no previews-first wait while converting) */
   sk_tick(); loc_apply();
   if (P.started && !P.ldd && dur() > 0) P.ldd = 1; /* the length is known: the loading line fades before the picture comes */

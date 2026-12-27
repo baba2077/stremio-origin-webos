@@ -119,6 +119,13 @@ static int sp_low_ram(void) {
 #define NTEX 15 /* (a TV: four more for the row, so a picture still fading out keeps its texture: 1.8 MB) */
 #endif
 static unsigned texA[NTEX]; static int texKA[NTEX] = { [0 ... NTEX - 1] = -1 }, texWA[NTEX], texHA[NTEX], shownK = -1; static double texUse[NTEX]; /* 0-2: the picture shown and its neighbours on either side; 3-10: the TV row's pictures (sp_get_cell), the least used one taken */
+static void sp_tex_free(void) {
+  for (int i = 0; i < NTEX; i++) {
+    if (texA[i]) { gfx_tex_free(texA[i]); texA[i] = 0; }
+    texKA[i] = -1; texWA[i] = 0; texHA[i] = 0; texUse[i] = 0;
+  }
+  shownK = -1;
+}
 static void cache_save(Ctx *c);
 static void ctx_drop(Ctx *c) { int last; pthread_mutex_lock(&c->mu); last = --c->refs == 0; pthread_mutex_unlock(&c->mu); if (!last) return;
   if (c->m) mkv_release(c->m); for (int i = 0; i < c->nk; i++) free(c->e[i].jpg); for (int i = 0; i < c->nq; i++) free(c->q[i].frame); for (int i = 0; i < RING; i++) free(c->ring[i].rgb);
@@ -218,7 +225,7 @@ static void *fetch_run(void *arg) { Ctx *c = arg; nice_to(10);
   pthread_mutex_lock(&c->mu); int me = c->nFetch++; if (me == 0) fprintf(stderr, "[seekprev] reading (%s)\n", c->partial ? "near the playhead" : "the whole film");
   while (!c->stop) {
     if (c->prep == 1 && c->got >= 48) { cache_save(c); c->stop = 1; fprintf(stderr, "[seekprev] the next episode's 48 pictures made and kept\n"); break; }
-    int room = c->nq < 24 && c->qBytes < (sp_low_ram() ? 8L << 20 : 16L << 20); /* (by count and by bytes: 24 keyframes of a 4K remux are 25-70 MB) */
+    int room = c->nq < 24 && c->qBytes < (sp_low_ram() ? 4L << 20 : 16L << 20); /* (by count and by bytes: 24 keyframes of a 4K remux are 25-70 MB) */
     double now = mono(); int focus = 0, k = room ? pick(c, &focus) : -1; if (room) c->exhausted = k < 0 && c->tier == 0 && !c->partial;
     if (!focus && c->capBytes > 0 && c->bytes >= c->capBytes) { static int said; if (!said) { said = 1; fprintf(stderr, "[seekprev] %ld MB read: no more background fill for this film (the finger still gets its pictures)\n", c->bytes >> 20); } k = -1; }
     int rcap = c->paused ? 4 : c->tor ? 3 : c->roomy ? 3 : 1; /* (playing: few readers beside the film; paused: more) */
@@ -315,10 +322,10 @@ static void *decode_run(void *arg) { Ctx *c = arg; void *dec = NULL; int lowered
     { /* memory first (see SP_BIG_PX): the size from the player while none is made yet (the film playing; the next
          episode's like it; never for a lighter copy, which is picked light) */
       if (!c->srcPx && c->prep != 3) { long vw = video_width(), vh = video_height(); if (vw > 0 && vh > 0) c->srcPx = vw * vh; }
-      int big = c->srcPx > SP_BIG_PX, unknownHeavy = !c->srcPx && c->heavy && c->prep != 3;
+      int big = c->srcPx > SP_BIG_PX, unknownRes = !c->srcPx && c->prep != 3;
       if (sp_low_ram() && big) { if (!c->bigSaid) { c->bigSaid = 1; fprintf(stderr, "[seekprev] a film above 1080p on a box with %d MB: no pictures of its own (memory)\n", plat_mem_total_mb()); } c->stop = 1; pthread_cond_broadcast(&c->cv); break; }
-      int hold = spMemLvl >= 2 || (big && me > 0) || (sp_low_ram() && unknownHeavy && mono() - c->t0 < 20);
-      if (sp_low_ram() && unknownHeavy && mono() - c->t0 >= 20) { if (!c->bigSaid) { c->bigSaid = 1; fprintf(stderr, "[seekprev] a heavy film whose size the player never told, on a box with %d MB: no pictures of its own (memory)\n", plat_mem_total_mb()); } c->stop = 1; pthread_cond_broadcast(&c->cv); break; }
+      int hold = spMemLvl >= 2 || (big && me > 0) || (sp_low_ram() && unknownRes && mono() - c->t0 < 20);
+      if (sp_low_ram() && unknownRes && c->heavy && mono() - c->t0 >= 20) { if (!c->bigSaid) { c->bigSaid = 1; fprintf(stderr, "[seekprev] a heavy film whose size the player never told, on a box with %d MB: no pictures of its own (memory)\n", plat_mem_total_mb()); } c->stop = 1; pthread_cond_broadcast(&c->cv); break; }
       if (hold) { if (dec) { pthread_mutex_unlock(&c->mu); api->close(dec); dec = NULL; pthread_mutex_lock(&c->mu); }
         if (spMemLvl >= 2 && !c->memSaid && me == 0) { c->memSaid = 1; fprintf(stderr, "[seekprev] the TV is nearly out of memory: no pictures made until it eases\n"); } else if (spMemLvl < 2) c->memSaid = 0;
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 1; pthread_cond_timedwait(&c->cv, &c->mu, &ts); continue; } }
@@ -446,7 +453,7 @@ int sp_torrents(void) { return prev_enabled() && !strcmp(store_get("seekPreviews
 static void ctx_close(void) { spHold = 0; /* (the film gone: no conversion of it to wait for) */ pthread_mutex_lock(&gmu); Ctx *c = cur; cur = NULL; pthread_mutex_unlock(&gmu); if (!c) return;
   pthread_mutex_lock(&c->mu); if (!c->partial || c->tor) cache_save(c); c->stop = 1; pthread_cond_broadcast(&c->cv);
   fprintf(stderr, "[seekprev] closed: %d pictures, %d none, %ld KB read in %.0f s, %.0f ms CPU each\n", c->got, c->fails, c->bytes / 1024, mono() - c->t0, c->meanMs); pthread_mutex_unlock(&c->mu); ctx_drop(c);
-  for (int i = 0; i < NTEX; i++) texKA[i] = -1; shownK = -1; }
+  sp_tex_free(); }
 void sp_close(void) { ctx_close(); }
 static void link_for(Ctx *c, double mbps);
 static void reuse_start(Ctx *c);
@@ -462,7 +469,7 @@ static Ctx *ctx_make(MkvSession *m, const char *key, int partial, int prep, doub
   c->W = mb >= 1500 ? 480 : 384; /* (a TV: a picture of about a third of the screen: 256 px came out blurred, magnified 2.7x) */
 #endif
   c->H = (c->W * 9 / 16) & ~1;
-  { const char *dv = getenv("SB_PREV_MEM"); long m = dv ? atol(dv) : sp_low_ram() ? 12 : mb <= 0 ? 32 : mb < 800 ? 16 : mb < 1100 ? 24 : mb < 1600 ? 32 : mb < 3100 ? 48 : 96; c->jpgMax = m << 20; } /* (the film's pictures in memory: capped to 12 MB on low-RAM TVs; SB_PREV_MEM: development) */
+  { const char *dv = getenv("SB_PREV_MEM"); long m = dv ? atol(dv) : sp_low_ram() ? 6 : mb <= 0 ? 32 : mb < 800 ? 16 : mb < 1100 ? 24 : mb < 1600 ? 32 : mb < 3100 ? 48 : 96; c->jpgMax = m << 20; } /* (the film's pictures in memory: capped to 6 MB on low-RAM TVs; SB_PREV_MEM: development) */
 #ifdef SB_PHONE
   c->slot = mb <= 0 || mb >= 4000 ? 10 : mb >= 2000 ? 15 : 30;
 #else
@@ -544,7 +551,7 @@ int sp_active(void) { return cur != NULL; }
    kept on this device for when it opens; NULL stops it */
 static Ctx *prepC; static MkvSession *prepM;
 static void prep_stop(void) { Ctx *c = prepC; prepC = NULL; prepM = NULL; if (!c) return; pthread_mutex_lock(&c->mu); if (!c->stop) cache_save(c); c->stop = 1; pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu); ctx_drop(c); }
-void sp_prepare(MkvSession *m, const char *key) { if (!m) { prep_stop(); return; } if (prepM == m || !prev_enabled() || !lib_ready() || (sp_metered && sp_metered())) return; if (mkv_key_count(m) < 4) return;
+void sp_prepare(MkvSession *m, const char *key) { if (!m) { prep_stop(); return; } if (sp_low_ram()) return; if (prepM == m || !prev_enabled() || !lib_ready() || (sp_metered && sp_metered())) return; if (mkv_key_count(m) < 4) return;
   prep_stop(); prepC = ctx_make(m, key, 0, 1, 0); if (prepC) { pthread_mutex_lock(&prepC->mu); prepC->dur = prepC->kt[prepC->nk - 1] + 5; prepC->ahead = -1; pthread_cond_broadcast(&prepC->cv); pthread_mutex_unlock(&prepC->mu); /* (its length from its last keyframe: nothing plays it to say) */ prepM = m; fprintf(stderr, "[seekprev] making the next episode's pictures ahead\n"); } }
 /* a downloaded file's previews made before the download says it's finished: every picture of the grid read from the
    file on the phone (no network, no caps), kept on this device for when it plays. One job at a time */
@@ -592,7 +599,20 @@ void sp_focus(double t, int dense) { Ctx *c = cur; if (!c) return; pthread_mutex
       if (c->nWant == 8) memmove(c->wantRgb, c->wantRgb + 1, 7 * sizeof(int)), c->nWant = 7; c->wantRgb[c->nWant++] = k; } }
 #endif
  pthread_cond_broadcast(&c->cv); pthread_mutex_unlock(&c->mu); }
-void sp_trim(void) { Ctx *c = cur; if (!c) return; pthread_mutex_lock(&c->mu); for (int i = 0; i < RING; i++) { free(c->ring[i].rgb); c->ring[i].rgb = NULL; c->ring[i].k = -1; } pthread_mutex_unlock(&c->mu); }
+void sp_trim(void) {
+  Ctx *c = cur;
+  int scrubbing = 0;
+  if (c) {
+    pthread_mutex_lock(&c->mu);
+    scrubbing = c->focusOn;
+    for (int i = 0; i < RING; i++) { free(c->ring[i].rgb); c->ring[i].rgb = NULL; c->ring[i].k = -1; }
+    long savedMax = c->jpgMax;
+    if (spMemLvl >= 2 && c->jpgMax > (2L << 20)) { c->jpgMax = 2L << 20; mem_thin(c); c->jpgMax = savedMax; }
+    else if (spMemLvl >= 1 && c->jpgMax > (4L << 20)) { c->jpgMax /= 2; mem_thin(c); c->jpgMax = savedMax; }
+    pthread_mutex_unlock(&c->mu);
+  }
+  if (!scrubbing) sp_tex_free();
+}
 /* a picture into texture slot (the lock held): unpacked if need be, uploaded once; tol >= 0: while it unpacks, the
    slot's last picture stands in when that near */
 static int tex_out(Ctx *c, int slot, int k, int kb, int exact, double t, double tol, SpPic *out) {
@@ -836,7 +856,7 @@ out:
   if (f) fclose(f); free(at); free(len); free(ta); free(tb); return placed; }
 static void *reuse_run(void *x) { Ctx *c = x; nice_to(10); reuse_check(c, 120, NULL, NULL); ctx_drop(c); return NULL; }
 static void reuse_start(Ctx *c) { pthread_mutex_lock(&c->mu); c->refs++; pthread_mutex_unlock(&c->mu); pthread_t t; if (pthread_create(&t, NULL, reuse_run, c)) ctx_drop(c); else pthread_detach(t); }
-int sp_verify_start(MkvSession *film, MkvSession *copy) { sp_verify_reset(); Vfy *v = calloc(1, sizeof *v); if (!v) return 0; v->a = film; v->b = copy; mkv_retain(film); mkv_retain(copy);
+int sp_verify_start(MkvSession *film, MkvSession *copy) { if (sp_low_ram()) return 0; sp_verify_reset(); Vfy *v = calloc(1, sizeof *v); if (!v) return 0; v->a = film; v->b = copy; mkv_retain(film); mkv_retain(copy);
   pthread_t t; if (pthread_create(&t, NULL, vfy_run, v)) { mkv_release(film); mkv_release(copy); free(v); return 0; } pthread_detach(t); vf = v; return 1; }
 int sp_verify_state(double *off) { Vfy *v = vf; if (!v) return -2; pthread_mutex_lock(&vfMu); int s = v->state; pthread_mutex_unlock(&vfMu); if (s > 0 && off) *off = v->off; return s; } /* 0 running, 1 the same, -1 not, -2 none */
 void sp_verify_reset(void) { Vfy *v = vf; vf = NULL; if (!v) return; pthread_mutex_lock(&vfMu); int done = v->state != 0; v->gone = 1; pthread_mutex_unlock(&vfMu); if (done) free(v); }
